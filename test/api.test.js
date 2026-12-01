@@ -1460,6 +1460,18 @@ function rawReq(method, url, headers = {}, body) {
     ok(r.data.url === 'https://github.com/GornBear/Gorn-AITavern/releases/latest', '下載連結不是這個儲存庫的頁面時：換成儲存庫的 Releases 頁面', r.data.url);
     const again = await j('GET', '/api/update-check');
     ok(again.data.checked === r.data.checked, '沒有按「立即檢查」時用暫存的結果（不會一直連線）');
+    // 用預設瀏覽器開啟：只開這個儲存庫底下的 GitHub 網址
+    r = await j('POST', '/api/open-link', { url: r.data.url });
+    ok(r.status === 200 && r.data.url === 'https://github.com/GornBear/Gorn-AITavern/releases/latest', '「前往下載」：用預設瀏覽器開 Releases 頁面', JSON.stringify(r.data));
+    r = await j('POST', '/api/open-link', { url: 'https://github.com/GornBear/Gorn-AITavern' });
+    ok(r.status === 200, '用預設瀏覽器開啟：專案首頁也可以');
+    for (const bad of ['https://evil.example.com/x', 'http://github.com/GornBear/Gorn-AITavern', 'https://github.com/GornBear/Gorn-AITavernX',
+      'https://github.com/GornBear/Gorn-AITavern/../other', 'https://x@github.com/GornBear/Gorn-AITavern', 'file:///C:/Windows/system32/calc.exe', 'javascript:alert(1)', '', 123]) {
+      r = await j('POST', '/api/open-link', { url: bad });
+      ok(r.status === 400, `用預設瀏覽器開啟：不是 AI 酒館 GitHub 頁面的網址不開（${bad}）`, r.status);
+    }
+    r = await j('POST', '/api/open-link', null);
+    ok(r.status === 400, '用預設瀏覽器開啟：沒有網址時回 400', r.status);
     ok(require(path.join(PROJ, 'lib/storage.js')).DEFAULT_SETTINGS.update_check === true, '預設每次啟動時檢查更新');
     r = await j('PUT', '/api/settings', { update_check: 'yes' });
     ok(r.status === 400, '自動檢查更新的設定只能是 true 或 false');
@@ -2819,9 +2831,9 @@ function rawReq(method, url, headers = {}, body) {
     // 區網的其他裝置不能做會永久刪掉或整份換掉資料的操作
     {
       const src = fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8');
-      const guarded = ["route('DELETE', '/api/trash/:kind/:name'", "route('DELETE', '/api/trash'", "route('DELETE', '/api/backups/:name'", "route('POST', '/api/backups/:name/restore'", "route('POST', '/api/import'"]
+      const guarded = ["route('DELETE', '/api/trash/:kind/:name'", "route('DELETE', '/api/trash'", "route('DELETE', '/api/backups/:name'", "route('POST', '/api/backups/:name/restore'", "route('POST', '/api/import'", "route('POST', '/api/open-link'"]
         .filter(r => { const at = src.indexOf(r); return at >= 0 && /localOnly\(req,/.test(src.slice(at, src.indexOf('\nroute(', at + 1))); });
-      ok(guarded.length === 5, '區網：永久刪除、清空垃圾桶、刪除與還原備份、匯入全部資料只有這台電腦可以做', guarded.join(' | '));
+      ok(guarded.length === 6, '區網：永久刪除、清空垃圾桶、刪除與還原備份、匯入全部資料、用預設瀏覽器開連結只有這台電腦可以做', guarded.join(' | '));
     }
     // #3 縮短垃圾桶保留天數：先說會刪幾項、問一次
     ok(/縮短並刪除/.test(fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8')), '縮短垃圾桶保留天數前先確認會永久刪除哪些項目');

@@ -19,6 +19,7 @@ const { NARRATOR, DIRECTOR_MAX_TOKENS, DIRECTOR_TEMPERATURE, cleanSpeakerText, p
 const backup = require('./lib/backup');
 const { stripThink, timeStamp, saveToDownloads, saveStreamToDownloads } = require('./lib/util');
 const zlib = require('zlib');
+const { spawn } = require('child_process');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { createLanAuth, hostAllowed } = require('./lib/lan-auth');
@@ -1253,6 +1254,28 @@ async function checkUpdate(force) {
 }
 // force=1：手動按「立即檢查」（不用暫存的結果）
 route('GET', '/api/update-check', async (req, res, p, query) => send(res, 200, await checkUpdate(query.get('force') === '1')));
+// 用系統的預設瀏覽器開 AI 酒館的 GitHub 頁面：應用程式視窗用的是獨立的瀏覽器設定檔，在視窗裡開會是沒有登入紀錄的新視窗
+// 只開這個儲存庫底下的網址，而且只有執行酒館的這台電腦可以用；測試與預覽設 TAVERN_NO_OPEN_LINK=1，不真的開瀏覽器
+function repoLink(s) {
+  let u; try { u = new URL(String(s)); } catch { return null; }
+  if (u.protocol !== 'https:' || u.host !== 'github.com' || u.username || u.password) return null;
+  const root = '/' + UPDATE_REPO;
+  return u.pathname === root || u.pathname.startsWith(root + '/') ? u.href : null; // URL 已經把 ../ 解開，不會跳到別的儲存庫
+}
+route('POST', '/api/open-link', async (req, res) => {
+  localOnly(req, '用預設瀏覽器開啟連結');
+  const href = repoLink((await readJsonBody(req))?.url);
+  if (!href) return send(res, 400, { error: '只能開啟 AI 酒館的 GitHub 頁面' });
+  if (process.env.TAVERN_NO_OPEN_LINK !== '1') {
+    const [cmd, args] = process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', href]]
+      : process.platform === 'darwin' ? ['open', [href]] : ['xdg-open', [href]];
+    await new Promise((ok, bad) => {
+      const c = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true });
+      c.once('error', bad); c.once('spawn', () => { c.unref(); ok(); });
+    });
+  }
+  send(res, 200, { ok: true, url: href });
+});
 // corrupt：損毀、讀不懂的設定檔（這時設定與金鑰會以預設值顯示，畫面上提示從備份還原）
 // 讀不懂、從對話清單略過的對話檔（啟動時提示一次）
 route('GET', '/api/broken-chats', (req, res) => send(res, 200, { files: store.brokenChatFiles() }));

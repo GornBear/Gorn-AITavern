@@ -755,7 +755,8 @@ async function openSettings() {
 
   // 關於：程式名稱與版本、檢查更新、GitHub 連結、授權
   const REPO = 'https://github.com/GornBear/Gorn-AITavern';
-  const link = (href, label) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label);
+  const link = (href, label) => h('a', { href, target: '_blank', rel: 'noopener noreferrer',
+    onclick: e => { if (IN_APP_WINDOW && !e.ctrlKey && !e.shiftKey && !e.metaKey) { e.preventDefault(); openLink(href); } } }, label); // 應用程式視窗：用預設瀏覽器開
   const updStatus = h('div', { class: 'update-status' });
   const updBtn = h('button', { type: 'button', onclick: () => runUpdateCheck(true) }, ic('refresh-cw', '立即檢查'));
   const updAuto = h('input', { type: 'checkbox', checked: s.update_check !== false });
@@ -775,7 +776,7 @@ async function openSettings() {
     if (!u.newer) return updStatus.append(h('p', {}, ic('check', `已經是最新版本（v${u.current}）`)), h('p', { class: 'muted small-note' }, `GitHub 上最新的是 v${u.latest}｜檢查時間 ${when}`));
     updStatus.append(
       h('p', { class: 'update-new' }, `有新版本：v${u.latest}（目前 v${u.current}）`),
-      h('div', { class: 'btns' }, h('button', { type: 'button', class: 'success', title: u.url, onclick: () => window.open(u.url, '_blank', 'noopener') }, ic('download', '前往下載'))),
+      h('div', { class: 'btns' }, h('button', { type: 'button', class: 'success', title: u.url, onclick: () => openLink(u.url) }, ic('download', '前往下載'))),
       u.notes ? h('details', { class: 'update-notes' }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body' }, u.notes)) : null,
       h('p', { class: 'muted small-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'));
   };

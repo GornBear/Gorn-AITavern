@@ -50,6 +50,14 @@ async function api(method, url, body, raw) {
   return j;
 }
 
+// 應用程式視窗（launch.js 開的，網址帶 ?app=1）用的是獨立的瀏覽器設定檔，在裡面開新分頁會是沒有登入紀錄的視窗：
+// AI 酒館自己的 GitHub 頁面改請伺服器用系統的預設瀏覽器開；不是應用程式視窗（一般瀏覽器、區網裝置）或失敗時照常開新分頁
+const IN_APP_WINDOW = new URLSearchParams(location.search).has('app');
+async function openLink(url) {
+  if (IN_APP_WINDOW) { try { await api('POST', '/api/open-link', { url }); return; } catch { /* 改用新分頁 */ } }
+  window.open(url, '_blank', 'noopener');
+}
+
 function toast(msg, err, ms) {
   const el = h('div', { class: err ? 'err' : '' }, msg);
   $('#toast').append(el);

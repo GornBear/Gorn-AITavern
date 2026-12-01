@@ -10,5 +10,6 @@ process.env.TAVERN_CONFIG ||= path.join(dir, 'config.json');
 process.env.TAVERN_WINDOW_FILE ||= path.join(dir, 'window.json');
 process.env.TAVERN_DOWNLOAD_DIR ||= path.join(dir, 'downloads'); // 匯出時直接存檔：不寫進真正的下載資料夾
 process.env.TAVERN_PROFILE_DIR ||= path.join(dir, 'app-profile'); // 清理快取：不碰真正的 data/app-profile
+process.env.TAVERN_NO_OPEN_LINK ||= '1'; // 「用預設瀏覽器開啟」不真的開瀏覽器
 console.log(`  預覽用的資料：${dir}`);
 require('../server');

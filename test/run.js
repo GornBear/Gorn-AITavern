@@ -48,7 +48,8 @@ function cleanup() {
     OPENAI_API_KEY: '', GEMINI_API_KEY: '', ANTHROPIC_API_KEY: '',
     TAVERN_GEMINI_URL: `http://127.0.0.1:${mockPort}/gemini`, // Gemini 原生 API 改連假的服務
     TAVERN_UPDATE_URL: `http://127.0.0.1:${mockPort}/github/releases/latest`, // 檢查更新改連假的服務
-  }, /http:\/\/127\.0\.0\.1:\d+/);
+    TAVERN_NO_OPEN_LINK: '1', // 「用預設瀏覽器開啟」只檢查網址，不真的開瀏覽器
+  },/http:\/\/127\.0\.0\.1:\d+/);
   // 伺服器記錄存成檔案：測試可以檢查某些操作不會印出錯誤
   const serverLog = path.join(tmp, 'server.log');
   const srv = children[children.length - 1];
