@@ -921,6 +921,7 @@ html[data-motion="off"] details::details-content { transition: none; }
 .wi-editor .entry .entry-body { padding: 12px; }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
 .badge.on { color: var(--accent); border-color: var(--accent); }
+.badge.warn { color: var(--danger); border-color: var(--danger); } /* 記憶庫：沒有關鍵字（不會被回想） */
 
 .prompt-msg { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; }
 .prompt-msg .role { padding: 4px 10px; font-size: 12px; background: var(--panel2); border-bottom: 1px solid var(--border); color: var(--accent); }
@@ -932,11 +933,13 @@ html[data-motion="off"] details::details-content { transition: none; }
 
 .only-mobile { display: none !important; }
 /* 狀態欄蓋在訊息區上（中等寬度的視窗）：左邊的對話清單 270px、狀態欄 288px 都佔掉之後，訊息區會窄到放不下（輸入區、對話框都被擠壞），
-   所以不推訊息區，改成從右邊滑出蓋在訊息區上，點遮罩或頁首的按鈕收起。界線和 chat.js 的 overlayMq 相同 */
+   所以不推訊息區，改成從右邊滑出蓋在訊息區上，點遮罩或頁首的按鈕收起。界線和 chat.js 的 overlayMq 相同。
+   面板與遮罩只到輸入區上緣（--composer-h 由 chat.js 量輸入區的高度）：打開面板時照樣可以打字、送出 */
 @media (min-width: 761px) and (max-width: 1099px) {
   #chatView.sp-open #chatCol { margin-right: 0; }
-  #chatView.sp-open #statusPanel { box-shadow: 0 0 30px rgba(0,0,0,.6); background: var(--panel-solid); }
-  #chatView.sp-open .sp-mask { display: block; position: absolute; inset: 0; z-index: 5; background: rgba(2, 5, 16, .45); }
+  #statusPanel { bottom: var(--composer-h, 0px); }
+  #chatView.sp-open #statusPanel { box-shadow: 0 0 30px rgba(0,0,0,.6); background: var(--panel-solid); border-bottom: 1px solid var(--border); }
+  #chatView.sp-open .sp-mask { display: block; position: absolute; inset: 0 0 var(--composer-h, 0px) 0; z-index: 5; background: rgba(2, 5, 16, .45); }
   .sp-collapse { display: none !important; } /* 被面板蓋住了：用遮罩或頁首的按鈕收起 */
 }
 @media (max-width: 760px) {

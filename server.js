@@ -13,6 +13,7 @@ const { statusDefOf, hasStatusFields, initialStatus, currentStatus, applyReplySt
   worldDefOf, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags } = require('./lib/status');
 const { isNewerVersion } = require('./lib/version');
 const { buildPrompt, buildWorldPrompt, substitute, estimateTokens, memoryCutIndex, npcLabel, LANGUAGES, languageNote } = require('./lib/prompt');
+const memlib = require('./lib/memory');
 const { streamChat, listModels, isSelfHosted } = require('./lib/providers');
 const { NARRATOR, DIRECTOR_MAX_TOKENS, DIRECTOR_TEMPERATURE, cleanSpeakerText, playRound, restorePresent } = require('./lib/turns');
 const backup = require('./lib/backup');
@@ -94,6 +95,10 @@ function decodeDataUrl(s) {
 }
 
 
+/** 角色卡的設定文字（描述、個性、情境、開場白、對話範例）：記憶庫不用出現在這裡的詞當關鍵字（見 lib/memory.js 的 cleanAutoKeys） */
+const cardSettingText = d => [d.description, d.personality, d.scenario, d.first_mes, ...(Array.isArray(d.alternate_greetings) ? d.alternate_greetings : []), d.mes_example]
+  .filter(s => typeof s === 'string' && s).join('\n');
+
 /**
  * 對話的擁有者：一般角色（key = 角色 ID），或大世界（key = world-<世界 ID>）。
  * 大世界在這裡才去讀取成員的角色卡，世界卡本身只存角色 ID。
@@ -147,11 +152,13 @@ function resolveOwner(key) {
       // 開場白：一串訊息，各自有發言者（旁白、玩家或成員角色；已移出世界的角色略過）
       opening: (w.opening || []).filter(o => ['narrator', 'user'].includes(o.speaker) || members.some(m => m.id === o.speaker)),
       ctx: { char: w.name, user: settings.user_name },
+      // 設定文字：世界的設定、開場白與所有成員的角色卡
+      settingText: () => [w.setting, ...(w.opening || []).map(o => o.content), ...members.map(m => cardSettingText(m.card))].filter(s => typeof s === 'string' && s).join('\n'),
       booksOff, allBooks: () => books,
       build: (history, memory, turn, opts = {}) => {
         // 輪到某個角色時，只用全域、世界專屬與他自己的世界書（別人的角色世界書屬於別人的知識）
         const self = turn && turn.speaker && turn.speaker !== 'narrator' ? members.find(m => m.id === turn.speaker) : null;
-        return buildWorldPrompt({ world: w, members, history, settings, books: usable(self ? worldBooks([self]) : books), memory, turn, speakerName,
+        return buildWorldPrompt({ world: w, members, history, settings, books: usable(self ? worldBooks([self]) : books), memory, archive: opts.archive ?? null, turn, speakerName,
           status: worldDefOf(w), current: opts.status ?? null, present: opts.present ?? null });
       },
     };
@@ -165,9 +172,10 @@ function resolveOwner(key) {
     expressions: store.expressionInfo(key).map(e => e.name), // 表情圖的名稱（有的話要求模型寫 <expression>）
     current: (msgs, exclude) => currentStatus(msgs, exclude),
     ctx: { char: ch.data.name, user: settings.user_name },
+    settingText: () => cardSettingText(ch.data),
     booksOff, allBooks: () => booksFor([ch], settings),
-    // opts.status：目前狀態（狀態欄；沒有就用欄位的初始值）
-    build: (history, memory, turn, opts = {}) => buildPrompt({ card: ch.data, history, settings, books: usable(booksFor([ch], settings)), memory, status: opts.status ?? null, expressions: store.expressionInfo(key).map(e => e.name) }),
+    // opts.status：目前狀態（狀態欄；沒有就用欄位的初始值）；opts.archive：這段對話的記憶庫
+    build: (history, memory, turn, opts = {}) => buildPrompt({ card: ch.data, history, settings, books: usable(booksFor([ch], settings)), memory, archive: opts.archive ?? null, status: opts.status ?? null, expressions: store.expressionInfo(key).map(e => e.name) }),
   };
 }
 
@@ -265,9 +273,11 @@ function renameScan(ownerKey, chat, from, to) {
     for (const h of hits) items.push({ i, ...h });
   });
   for (const h of findName(chat.memory, from)) items.push({ i: -1, ...h }); // i = -1：記憶
+  // i = -2：記憶庫的條目（a＝條目 id，f＝標題 title 或內容 content）
+  for (const e of chat.memory_archive || []) for (const f of ['title', 'content']) for (const h of findName(e[f], from)) items.push({ i: -2, a: e.id, f, t: e.title, ...h });
   return { greetings: Object.keys(greet).length, items, older, start };
 }
-/** 套用：開場白依模板換；edits = [{ i, at }]（i = -1 是記憶）只換這些位置（位置上的字確實是舊名字才換） */
+/** 套用：開場白依模板換；edits = [{ i, at }]（i = -1 是記憶、i = -2 是記憶庫的條目，另外帶 a、f）只換這些位置（位置上的字確實是舊名字才換） */
 function applyRename(ownerKey, chat, { from, to, edits = [] }) {
   if (!from.trim() || !to.trim() || from === to) return;
   const greet = greetingRenames(ownerKey, chat, from, to);
@@ -275,8 +285,10 @@ function applyRename(ownerKey, chat, { from, to, edits = [] }) {
   const byTarget = new Map();
   for (const e of Array.isArray(edits) ? edits : []) {
     if (!Number.isInteger(e?.i) || !Number.isInteger(e?.at) || greet[e.i]) continue;
-    if (!byTarget.has(e.i)) byTarget.set(e.i, new Set());
-    byTarget.get(e.i).add(e.at);
+    if (e.i === -2 && (typeof e.a !== 'string' || !['title', 'content'].includes(e.f))) continue;
+    const key = e.i === -2 ? `-2:${e.a}:${e.f}` : e.i;
+    if (!byTarget.has(key)) byTarget.set(key, new Set());
+    byTarget.get(key).add(e.at);
   }
   const rep = (text, ats) => {
     let t = String(text);
@@ -285,6 +297,12 @@ function applyRename(ownerKey, chat, { from, to, edits = [] }) {
   };
   for (const [i, ats] of byTarget) {
     if (i === -1) { if (chat.memory) chat.memory = rep(chat.memory, ats); continue; }
+    if (typeof i === 'string') {
+      const [, id, f] = i.split(':');
+      const e = (chat.memory_archive || []).find(x => x.id === id);
+      if (e && typeof e[f] === 'string') e[f] = rep(e[f], ats);
+      continue;
+    }
     const m = chat.messages[i]; if (!m) continue;
     m.content = rep(m.content, ats);
     if (Array.isArray(m.swipes)) m.swipes[m.swipe_id || 0] = m.content; // 只改目前顯示的版本
@@ -305,6 +323,8 @@ function branchChat(ownerKey, fromId, upto) {
   if ((src.memory_upto || 0) <= n && src.memory) {
     chat.memory = src.memory; chat.memory_upto = src.memory_upto || 0; chat.memory_cut = src.memory_cut || 0; chat.memory_updated = src.memory_updated;
     if (src.memory_stale) chat.memory_stale = true; // 編輯過的訊息也複製過去了，記憶一樣待重新整理
+    // 記憶庫一起帶過去：自動產生的條目來源都在記憶進度之前（也就在分支點之前）
+    if (Array.isArray(src.memory_archive)) chat.memory_archive = structuredClone(src.memory_archive);
   }
   return store.saveChat(ownerKey, chat);
 }
@@ -312,14 +332,28 @@ function branchChat(ownerKey, fromId, upto) {
 // 每次刪除在原本的位置留一個「訊息已刪除」的框，記下刪掉的訊息，可以放回去。存在對話檔裡（備份會跟著對話檔），
 // 但不是訊息：不會送給 AI，也不會出現在匯出的對話與分支裡（分支只複製指定的欄位）。每段對話最多留最近 10 筆，清空聊天時一起清掉。
 // 欄位：id、i（框在第 i 則訊息前面）、time（刪除的時間，之後才出現的訊息算「新訊息」）、msgs（刪掉的訊息）、
-// mem／cut（刪除時其中前幾則已經整理進記憶／已經壓縮，還原時記憶進度與切點要跟著加回去）
+// mem／cut（刪除時其中前幾則已經整理進記憶／已經壓縮，還原時記憶進度與切點要跟著加回去）。
+// 一次刪好幾則時，刪掉的訊息不存在對話檔裡（長對話會讓對話檔一直很大）：刪除前的完整對話本來就留一份在垃圾桶，
+// 框只記 trash（那份的 id）、from（刪掉的訊息在那份裡的位置）、n（則數）、head（第一則的開頭，畫面上預覽用），還原時從垃圾桶拿回來
 const DELETED_KEEP = 10;
+/** 框裡刪掉了幾則訊息 */
+const delCount = d => (Array.isArray(d.msgs) ? d.msgs.length : Number(d.n) || 0);
+/** 框裡刪掉的訊息：存在垃圾桶的從那裡讀回來；垃圾桶裡的已經清掉時丟出 410 */
+function deletedMsgs(d) {
+  if (Array.isArray(d.msgs)) return d.msgs.filter(store.isChatMessage);
+  const snap = store.readTrashChat(d.trash);
+  const msgs = snap ? snap.messages.slice(d.from, d.from + d.n).filter(store.isChatMessage) : [];
+  if (!snap || msgs.length !== d.n)
+    throw Object.assign(new Error('這些訊息存在垃圾桶裡的備份已經清掉了（超過保留天數或手動刪除），沒辦法還原。可以按 × 關掉這個框'), { status: 410 });
+  return msgs;
+}
 /** 從第 j 則起移除 k 則訊息：記憶進度、壓縮切點、「訊息已刪除」框的位置跟著往前移 */
 function shiftOnRemove(chat, j, k) {
   const fix = v => (v <= j ? v : v >= j + k ? v - k : j);
   if (chat.memory_upto) chat.memory_upto = fix(chat.memory_upto);
   if (chat.memory_cut) chat.memory_cut = fix(chat.memory_cut);
   for (const d of chat.deleted || []) d.i = fix(d.i);
+  memlib.shiftArchive(chat, fix); // 記憶庫條目的來源範圍
 }
 /**
  * 在第 j 則的位置放回 k 則訊息 d.msgs：後面的框往後移；記憶進度與切點在 j 之後的跟著加 k。
@@ -336,13 +370,23 @@ function shiftOnInsert(chat, j, k, d) {
   if (cut > j) chat.memory_cut = cut + k;
   else if (cut === j && mem && inCut) chat.memory_cut = cut + Math.min(inCut, (chat.memory_upto || 0) - cut);
   for (const x of chat.deleted || []) if (x.i > j) x.i += k;
+  // 記憶庫條目的來源範圍：刪除時記下了原本的範圍（d.arc），刪除之後沒被別的操作移動過就直接放回原本的範圍；
+  // 對不上時（例如中間又刪了別的）：在放回位置之後的往後移，剛好停在放回位置的結尾也算進去（寧可多算，不會把還在聊天紀錄裡的內容重複送出）
+  const rec = new Map((d.arc || []).map(([id, f, t]) => [id, [f, t]]));
+  const removed = v => (v <= j ? v : v >= j + k ? v - k : j);
+  for (const e of chat.memory_archive || []) {
+    if (e.from == null || e.to == null) continue;
+    const o = j === d.i && k === delCount(d) ? rec.get(e.id) : null;
+    if (o && removed(o[0]) === e.from && removed(o[1]) === e.to) [e.from, e.to] = o;
+    else { if (e.from > j) e.from += k; if (e.to >= j) e.to += k; }
+  }
   return gap;
 }
 /** 整段對話換掉訊息（清空聊天以外，例如從較舊的回應重新生成時刪掉之後的訊息）：框的位置不能超過訊息數 */
 function clampDeleted(chat) {
   if (!Array.isArray(chat.deleted)) return;
   const n = chat.messages.length;
-  chat.deleted = chat.deleted.filter(d => d && typeof d.id === 'string' && Array.isArray(d.msgs) && d.msgs.length);
+  chat.deleted = chat.deleted.filter(d => d && typeof d.id === 'string' && (Array.isArray(d.msgs) || typeof d.trash === 'string') && delCount(d) > 0);
   for (const d of chat.deleted) d.i = Math.max(0, Math.min(Number.isInteger(d.i) ? d.i : n, n));
   if (!chat.deleted.length) delete chat.deleted;
 }
@@ -413,9 +457,11 @@ function stopJobs(pred) {
  * limit > 0 時只取最近 limit 則（導演用）；exclude：正在生成的那一則
  */
 function historyFor(chat, settings, { exclude = null, limit = 0 } = {}) {
-  let list = chat.messages.slice(memoryCutIndex(chat, settings)).filter(m => m !== exclude);
+  const cut = memoryCutIndex(chat, settings);
+  // idx：在整段對話裡的位置（記憶庫的回想用來判斷條目的來源是不是還在聊天紀錄裡）
+  let list = chat.messages.slice(cut).map((m, j) => [m, cut + j]).filter(([m]) => m !== exclude);
   if (limit > 0) list = list.slice(-limit);
-  return list.map(m => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker, npc: m.npc, narration: m.narration }));
+  return list.map(([m, idx]) => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker, npc: m.npc, narration: m.narration, idx }));
 }
 /**
  * 你這一側的一則訊息：一般（你的角色）、你扮演的 NPC（npc：名字）、或你寫的旁白（narration）。
@@ -470,8 +516,12 @@ function settleStatus(owner, chat, target, prefix = '', src = target.content) {
   if (status || !prefix) arr[target.swipe_id || 0] = status;
   target.swipe_status = arr;
 }
-/** 組提示詞時的狀態欄參數：目前狀態（不算正在生成的那一則）、大世界的在場角色（旁白的狀態說明只列在場的） */
-const statusOpts = (owner, chat, exclude = null) => ({ status: owner.current(chat.messages, exclude), present: Array.isArray(chat.present) ? chat.present : null });
+/**
+ * 組提示詞時的參數：狀態欄的目前狀態（不算正在生成的那一則）、大世界的在場角色（旁白的狀態說明只列在場的）、
+ * 這段對話的記憶庫（回想用）
+ */
+const statusOpts = (owner, chat, exclude = null) => ({ status: owner.current(chat.messages, exclude), present: Array.isArray(chat.present) ? chat.present : null,
+  archive: Array.isArray(chat.memory_archive) ? chat.memory_archive : null });
 /**
  * 生成完成：這次的思考過程記在目前的版本上。這次沒有思考（例如換成不會思考的模型）就清掉；
  * 「繼續」時（prefix）前半段已經有思考，這次沒有就保留原本的
@@ -779,7 +829,8 @@ async function handleGenerate(req, res) {
 
 // ---------- 記憶（每段對話的劇情摘要＋重點） ----------
 // memory_stale：已經整理進記憶的訊息被編輯過，記憶裡還是舊的內容；下次生成完成後在背景從頭重新整理（見 autoResummarize）
-const MEMORY_KEYS = ['memory', 'memory_upto', 'memory_updated', 'memory_cut', 'memory_prev', 'memory_partial', 'memory_stale'];
+// memory_archive：記憶庫（一則一則的過去細節，對話提到關鍵字時才回想；見 lib/memory.js、docs/記憶庫設計稿.md）
+const MEMORY_KEYS = ['memory', 'memory_upto', 'memory_updated', 'memory_cut', 'memory_prev', 'memory_partial', 'memory_stale', 'memory_archive'];
 // 對話設定（只對這段對話有效）：生成中也可以修改，生成存檔時以檔案裡的為準
 // 這段對話自己的生成參數（沒設定＝跟隨目前的模型設定）：上下文長度、創意發散度（Temperature）、回覆長度
 const CHAT_GEN_KEYS = ['context_tokens', 'temperature', 'max_tokens'];
@@ -808,7 +859,7 @@ const stripThinkText = s => stripThink(s).trim();
  * 請 AI 把「目前的記憶」和尚未整理的訊息合併成新的記憶。
  * full = true 時從頭重新整理。訊息太多時會分段處理，每段完成就存檔。
  */
-async function summarizeChat(charId, chatId, { full = false, until = Infinity } = {}) {
+async function summarizeChat(charId, chatId, { full = false, until = Infinity, start = 0 } = {}) {
   const key = jobKey(charId, chatId);
   const running = memJobs.get(key);
   if (running) {
@@ -824,7 +875,8 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity } 
     applyChatSettings(owner, chat); // 這段對話自己的玩家名字
     const ctx = { char: owner.name, user: settings.user_name || 'User' };
     const msgs = chat.messages;
-    let upto = full ? 0 : Math.min(chat.memory_upto || 0, msgs.length);
+    // start：只整理近期（記憶視窗選的）：更早還沒整理的訊息跳過，不進記憶
+    let upto = Math.max(full ? 0 : Math.min(chat.memory_upto || 0, msgs.length), Math.min(start, msgs.length));
     let memory = full ? '' : chat.memory || '';
     // 壓縮時只需要整理到切點；刪除訊息後自動從頭重新整理時，只整理到原本的進度
     const stop = Math.min(until, msgs.length);
@@ -832,7 +884,12 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity } 
     // 全部重新整理會取代目前的記憶：先留一版，可以「換回上一版」
     // 上一次從頭整理到一半被中斷（memory_partial，例如連續刪了好幾則、每次都重新開始）：目前的記憶只是半成品，
     // 「上一版」要留住中斷前的那份，不能被半成品蓋掉
-    const before = full && chat.memory?.trim() && !chat.memory_partial ? { text: chat.memory, upto: chat.memory_upto || 0, cut: chat.memory_cut || 0, time: chat.memory_updated || Date.now() } : null;
+    const before = full && chat.memory?.trim() && !chat.memory_partial ? memorySnapshot(chat) : null;
+    // 記憶庫：記錄員同一次呼叫另外寫出這一段的條目（關閉記憶庫時不要求，輸出整段就是記憶，和以前一樣）。
+    // 全部重新整理：自動產生的條目從頭重建，手動新增或改過的（manual）保留
+    const useArchive = settings.archive_enabled !== false;
+    const names = [ctx.char, ctx.user, ...(owner.members || []).map(m => m.card.name)];
+    let rebuilt = full && useArchive ? (chat.memory_archive || []).filter(e => e.manual) : null;
 
     const system = substitute(settings.memory_prompt || store.DEFAULT_SETTINGS.memory_prompt, ctx);
     // 每段送出的對話量：上下文長度扣掉回應、記憶與指令
@@ -854,6 +911,7 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity } 
       const npcNote = settings.chat_npcs.length || settings.chat_narration
         ? `\n\n註：標註「（NPC，由${ctx.user}扮演）」的發言屬於那位 NPC，不是 ${ctx.user} 本人說的，相關資訊請歸到角色與關係，不要寫進 ${ctx.user} 的設定；標註「（旁白，由${ctx.user}撰寫）」的是場景描述。` : '';
       const user = `[目前的記憶]\n${memory.trim() || '（尚無）'}\n\n[新的對話內容]\n${lines.join('\n\n')}${npcNote}\n\n請輸出整合後的完整記憶。`
+        + (useArchive ? '\n\n' + memlib.archiveNote(names) : '') // 記憶庫的格式說明（程式附加，改過記錄員提示詞照樣能用）
         + (languageNote(settings) ? '\n\n' + languageNote(settings) : ''); // 對話語言的提醒放在最後
       let out = '';
       const aborted = () => Object.assign(new Error('已中止整理記憶（對話被清空、刪除訊息、刪除或還原）'), { status: 409 });
@@ -861,7 +919,18 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity } 
         .catch(e => { throw ac.signal.aborted ? aborted() : e; });
       if (ac.signal.aborted) throw aborted();
       out = stripThinkText(out);
+      const truncated = ['length', 'max_tokens'].includes(r.stop_reason);
+      let entries = [], complete = !truncated;
+      if (useArchive) {
+        const parsed = memlib.parseRecorderOutput(out, { names, common: owner.settingText(), truncated });
+        out = parsed.memory; entries = memlib.autoEntries(parsed.entries, upto, end); complete = parsed.complete;
+      }
       if (!out) throw new Error('AI 沒有回傳記憶內容，請稍後再試，或檢查「最大回應 tokens」是否太小');
+      // 回覆被截斷、記憶沒寫完：不能拿半截的記憶取代原本的（進度也不前進），這次的結果放棄
+      if (!complete) {
+        const where = Number.isFinite(chat.max_tokens) ? '「對話設定」把「回覆長度」' : '「設定」把「最大回應 tokens」';
+        throw new Error(`整理記憶的回覆達到長度上限（${settings.max_tokens} tokens）被截斷，記憶沒有寫完。為了不讓殘缺的內容蓋掉原本的記憶，這次的結果沒有存。請到${where}調高後再整理一次`);
+      }
       // 只更新記憶欄位與用量，不動到訊息（生成或編輯可能同時進行）
       chat = store.getChat(charId, chatId);
       // 整理期間這一段的訊息被清空、刪除或改動（任何一則對不上，包括中間的）：這次的結果對不上，放棄不存
@@ -876,6 +945,11 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity } 
         if (upto < stop) chat.memory_partial = true; else { delete chat.memory_partial; delete chat.memory_stale; } // 從頭整理完：編輯過的內容也已經在記憶裡
       }
       chat.memory = memory; chat.memory_upto = upto; chat.memory_updated = Date.now();
+      // 記憶庫：這一段的條目接在後面（到上限就不再新增）。全部重新整理時以重建中的那份為準（第一段就換掉舊的自動條目）
+      const baseArc = rebuilt || chat.memory_archive || [];
+      const add = entries.slice(0, Math.max(0, memlib.ARCHIVE_MAX - baseArc.length));
+      if (rebuilt) rebuilt = [...rebuilt, ...add];
+      if (rebuilt || add.length) chat.memory_archive = memlib.sortArchive(rebuilt || [...baseArc, ...add]);
       if (r.usage) chat.usage = sumUsage(chat.usage, r.usage);
       chat = store.saveChat(charId, chat);
     }
@@ -895,9 +969,10 @@ function autoResummarize(charId, chatId, chat) {
   if (!s.memory_enabled || !s.memory_auto || !chat.memory?.trim()) return false;
   const until = chat.memory_upto || 0;
   if (!until) {
-    // 整理過的訊息全刪了：沒有東西可以整理，記憶清空（原本的留成上一版）
+    // 整理過的訊息全刪了：沒有東西可以整理，記憶清空（原本的留成上一版）；記憶庫只留手動新增或改過的條目
     const c = store.getChat(charId, chatId);
     keepMemoryPrev(c); c.memory = ''; c.memory_upto = 0; c.memory_cut = 0; c.memory_updated = Date.now(); delete c.memory_partial; delete c.memory_stale;
+    if (c.memory_archive) c.memory_archive = c.memory_archive.filter(e => e.manual);
     for (const d of c.deleted || []) d.mem = d.cut = 0;
     store.saveChat(charId, c, { touch: false });
     return 'cleared';
@@ -921,9 +996,15 @@ function directorSettings(settings) {
   if (thinking && cur !== 'low') s[p] = { ...settings[p], [key]: 'low' };
   return s;
 }
-/** 記憶被取代前留一版（手動編輯、全部重新整理）；記憶是空的就不留 */
+/** 目前的記憶（含記憶庫）存成「上一版」的格式 */
+function memorySnapshot(chat) {
+  // archive 一律帶上（沒有記憶庫時是空的）：換回這一版時記憶庫也回到當時。舊版留下的上一版沒有 archive，換回時記憶庫不動
+  return { text: chat.memory || '', upto: chat.memory_upto || 0, cut: chat.memory_cut || 0, time: chat.memory_updated || Date.now(),
+    archive: structuredClone(chat.memory_archive || []) };
+}
+/** 記憶被取代前留一版（手動編輯、全部重新整理）；記憶與記憶庫都是空的就不留 */
 function keepMemoryPrev(chat) {
-  if (chat.memory?.trim()) chat.memory_prev = { text: chat.memory, upto: chat.memory_upto || 0, cut: chat.memory_cut || 0, time: chat.memory_updated || Date.now() };
+  if (chat.memory?.trim() || chat.memory_archive?.length) chat.memory_prev = memorySnapshot(chat);
 }
 /** 中止背景整理記憶／壓縮，並等它們真的結束（還原備份、匯入、刪除對話前） */
 async function stopMemoryJobs(pred = () => true) {
@@ -983,7 +1064,7 @@ function planCompress(chat, owner) {
   const cut = memoryCutIndex(chat, settings);
   const msgs = chat.messages;
   if (msgs.length - cut < 4) return 0;
-  const history = msgs.slice(cut).map(m => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker }));
+  const history = msgs.slice(cut).map((m, j) => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker, idx: cut + j }));
   const turns = owner.kind === 'world' && (chat.turn_mode || owner.world.turn_mode) === 'turns' && owner.members.length;
   const { info } = owner.build(history, chat.memory, turns ? { speaker: owner.members[0].id } : null, statusOpts(owner, chat));
   const budget = info.history_budget, tokens = info.history_tokens;
@@ -1020,6 +1101,48 @@ function compressChat(charId, chatId, newCut) {
   compressJobs.set(key, run);
   return run;
 }
+/**
+ * 匯入的長對話：送出前要先把多少舊訊息整理進記憶（只估算，不呼叫 API）。
+ * 回傳 { cut, total, all, recent }：all＝從還沒整理的地方整理到切點；recent＝只整理切點前最近的一段（約 2 次呼叫的量，整段都在裡面時是 null）。
+ * 各自是 { from, messages, chunks（呼叫次數）, tokens（輸入的估計量） }。
+ * 不需要壓縮時回傳 null；ask = true 時，要整理的量不多（少於 IMPORT_ASK_CHUNKS 次呼叫）也回傳 null（不用問，照平常送出時整理）
+ */
+const IMPORT_ASK_CHUNKS = 3; // 整理要呼叫這麼多次以上，先問你要怎麼整理（匯入長對話、記憶視窗）
+function importMemoryPlan(charId, chat, ask = false) {
+  const owner = resolveOwner(charId);
+  const cut = planCompress(chat, owner); // 也套用了這段對話自己的設定（上下文長度、回應長度）
+  if (!cut) return null;
+  const plan = summarizePlan(owner, chat, Math.min(chat.memory_upto || 0, cut), cut, '');
+  if (ask && plan.all.chunks < IMPORT_ASK_CHUNKS) return null;
+  return { cut, total: chat.messages.length, ...plan };
+}
+/**
+ * 估算把 start～to（不含）的訊息整理進記憶要呼叫幾次、輸入多少 tokens（只估算，不呼叫 API）。
+ * 和 summarizeChat 一樣的分段方式；owner.settings 要先套用這段對話自己的設定。memory：整理開始時已有的記憶。
+ * 回傳 { all, recent }：all＝整段；recent＝只整理最近的一段（約 2 次呼叫的量；整段都在裡面時是 null）。
+ * 各自是 { from, messages, chunks（呼叫次數）, tokens（輸入的估計量） }
+ */
+function summarizePlan(owner, chat, start, to, memory = '') {
+  const s = owner.settings;
+  const system = estimateTokens(substitute(s.memory_prompt || store.DEFAULT_SETTINGS.memory_prompt, owner.ctx));
+  const mem = estimateTokens(memory);
+  const chunkBudget = Math.max(1500, (s.context_tokens || 8000) - (s.max_tokens || 1024) - mem - system - 800);
+  const toks = chat.messages.map((m, i) => (i >= start && i < to ? estimateTokens(stripThinkText(m.content)) + 4 : 0));
+  // 每次呼叫另外加上指令與逐漸變長的記憶（記憶粗估 1500，已有的記憶比較長時用它的長度）
+  const est = from => {
+    let chunks = 0, used = Infinity, sum = 0;
+    for (let i = from; i < to; i++) {
+      if (used + toks[i] > chunkBudget) { chunks++; used = 0; }
+      used += toks[i]; sum += toks[i];
+    }
+    return { from, messages: to - from, chunks, tokens: sum + chunks * (system + Math.max(1500, mem)) };
+  };
+  const all = est(start);
+  let from = to, acc = 0;
+  while (from > start && acc + toks[from - 1] <= chunkBudget * 2) acc += toks[--from];
+  if (from === to) from--; // 最後一則就超過：至少整理一則
+  return { all, recent: from > start ? est(from) : null };
+}
 /** 生成完成後：聊天紀錄已經超過門檻就先在背景壓縮，下一次送出時就不用等 */
 function maybeAutoCompress(charId, chatId, chat, owner) {
   let cut = 0;
@@ -1051,9 +1174,10 @@ const SETTING_RANGES = {
   keep_status: [0, 1000, '保留狀態欄的則數'], history_cap_char: [0, 1e8, '角色對話的聊天紀錄上限'], history_cap_world: [0, 1e8, '大世界的聊天紀錄上限'],
   backup_keep: [0, 100, '自動備份保留份數'], trash_days: [1, 365, '垃圾桶保留天數'], compress_threshold: [20, 95, '壓縮門檻'],
   compress_keep: [5, 90, '壓縮後保留的原文'], chat_render: [0, 100000, '一開始顯示的訊息數'],
+  archive_tokens: [500, 8000, '記憶庫每次回想的上限'], archive_scan: [1, 20, '記憶庫比對的訊息數'],
 };
 // 這些欄位要是整數（下拉選單的值；手動送出的小數、字串一律拒絕）
-const INT_SETTINGS = new Set(['backup_keep', 'trash_days', 'compress_threshold', 'compress_keep', 'chat_render', 'retry_max', 'director_history', 'keep_status']);
+const INT_SETTINGS = new Set(['backup_keep', 'trash_days', 'compress_threshold', 'compress_keep', 'chat_render', 'retry_max', 'director_history', 'keep_status', 'archive_tokens', 'archive_scan']);
 /** 數值欄位要是範圍內的數字（畫面上有擋，這裡再檢查一次，避免存進 "abc"、負數或小數，生成時送出錯誤的參數） */
 function checkRanges(obj) {
   for (const [k, [lo, hi, label]] of Object.entries(SETTING_RANGES)) {
@@ -1068,7 +1192,7 @@ function checkRanges(obj) {
  * 例如 openai: "xyz" 合併後會變成 { "0": "x", "1": "y", "2": "z", … }，之後也拿不掉
  */
 const OBJ_SETTINGS = ['openai', 'gemini', 'anthropic', 'appearance'];
-const BOOL_SETTINGS = ['memory_enabled', 'memory_auto', 'use_card_system_prompt', 'first_run_done', 'update_check', 'external_images'];
+const BOOL_SETTINGS = ['memory_enabled', 'memory_auto', 'archive_enabled', 'use_card_system_prompt', 'first_run_done', 'update_check', 'external_images'];
 const TEXT_SETTINGS = ['main_prompt', 'world_prompt', 'memory_prompt', 'user_persona', 'user_name'];
 function checkShapes(obj) {
   const bad = msg => Object.assign(new Error(msg), { status: 400 });
@@ -1278,8 +1402,12 @@ const today = () => new Date().toLocaleDateString('sv-SE'); // 2026-11-17
 // 垃圾桶：刪除的角色、大世界、世界書與對話（超過保留天數自動清掉）
 route('GET', '/api/trash', (req, res) => send(res, 200, store.listTrash()));
 route('POST', '/api/trash/:kind/:name/restore', (req, res, p) => send(res, 200, { restored: store.restoreTrashItem(p.kind, p.name) }));
-route('DELETE', '/api/trash/:kind/:name', (req, res, p) => { store.deleteTrashItem(p.kind, p.name); send(res, 200, store.listTrash()); });
-route('DELETE', '/api/trash', (req, res) => send(res, 200, { removed: store.emptyTrash(), ...store.listTrash() }));
+// 會永久刪掉或整份換掉資料的操作（永久刪除、清空垃圾桶、刪除與還原備份、匯入全部資料）：區網的其他裝置不能做，誤觸就救不回來
+const localOnly = (req, what) => {
+  if (!isLoopback(req)) throw Object.assign(new Error(`只有執行酒館的這台電腦可以${what}`), { status: 403 });
+};
+route('DELETE', '/api/trash/:kind/:name', (req, res, p) => { localOnly(req, '永久刪除垃圾桶裡的項目'); store.deleteTrashItem(p.kind, p.name); send(res, 200, store.listTrash()); });
+route('DELETE', '/api/trash', (req, res) => { localOnly(req, '清空垃圾桶'); send(res, 200, { removed: store.emptyTrash(), ...store.listTrash() }); });
 route('GET', '/api/backups',(req, res) => send(res, 200, { keep: store.getSettings().backup_keep, ...backup.backupStatus() }));
 route('POST', '/api/backups', async (req, res) => {
   // 手動備份：不參與自動輪替，也不會刪掉其他備份（自動備份關閉時也一樣）；不需要時在清單裡自己刪
@@ -1287,10 +1415,11 @@ route('POST', '/api/backups', async (req, res) => {
   const name = await backup.createBackupAsync({ force: true, kind: 'manual' });
   send(res, 200, { name, ...backup.backupStatus() });
 });
-route('DELETE', '/api/backups/:name', (req, res, p) => { backup.deleteBackup(p.name); send(res, 200, backup.backupStatus()); });
+route('DELETE', '/api/backups/:name', (req, res, p) => { localOnly(req, '刪除備份'); backup.deleteBackup(p.name); send(res, 200, backup.backupStatus()); });
 route('GET', '/api/backups/:name/download', (req, res, p) => sendExport(res, EXPORTS.backup({ id: p.name })));
 route('POST', '/api/backups/:name/restore', async (req, res, p) => {
-  const bundle = backup.readBackup(p.name); // 先確認備份讀得到，再停下進行中的工作
+  localOnly(req, '還原備份');
+  const bundle =backup.readBackup(p.name); // 先確認備份讀得到，再停下進行中的工作
   stopJobs(() => true); // 進行中的生成、整理記憶先停下來，避免把舊資料寫回去
   await stopMemoryJobs();
   send(res, 200, backup.restore(bundle));
@@ -1304,6 +1433,7 @@ route('GET', '/api/export/estimate', (req, res, p, q) => {
 route('POST', '/api/import', async (req, res) => {
   // 上限 600 MB：解壓縮後超過約 5 億字元就解析不了（lib/backup.js 的 IMPORT_MAX_CHARS），
   // 圖片的 base64 壓縮後大約剩四分之三，再大的檔案一定匯不進來，就不必整個讀進記憶體
+  localOnly(req, '匯入全部資料（會取代目前所有資料）'); // 先檢查：不讀別台裝置送來的大檔案
   const buf = await readBody(req, 600 * 1024 * 1024);
   stopJobs(() => true);
   await stopMemoryJobs();
@@ -1429,12 +1559,18 @@ route('POST', '/api/characters/import', async (req, res) => {
   // 角色卡 V3 的 assets：表情圖（emotion）放進 expressions/；.charx 沒有 PNG 本體，封面用 icon（PNG 才用）
   const assets = expr.cardAssets(card, files);
   const skipped = [...assets.skipped];
+  // 封面是 JPEG、WebP、GIF（RisuAI 匯出的常見）：交給瀏覽器轉成 PNG 再存（cover_convert，見 world.js 的匯入）
+  let cover_convert = null;
   if (!cover && files && assets.icon) {
-    if (png.isPng(assets.icon)) cover = assets.icon; else skipped.push({ file: '封面', reason: '不是 PNG，沒有匯入' });
+    const t = expr.imageType(assets.icon); // 看檔頭：png／webp／gif／jpg
+    const mime = t && t !== 'png' ? (t === 'jpg' ? 'image/jpeg' : `image/${t}`) : null;
+    if (png.isPng(assets.icon)) cover = assets.icon;
+    else if (mime && assets.icon.length <= 20 * 1024 * 1024) cover_convert = `data:${mime};base64,${assets.icon.toString('base64')}`;
+    else skipped.push({ file: '封面', reason: mime ? '圖片太大，沒有匯入' : '不是圖片，沒有匯入' });
   }
   const id = store.saveCharacter(null, data, { cover });
   const r = assets.emotions.length ? expr.importCardEmotions(store.getCharDir(id), assets.emotions) : { added: [] , skipped: [] };
-  send(res, 200, { id, name: data.name, expressions: { added: r.added, skipped: [...skipped, ...r.skipped] } });
+  send(res, 200, { id, name: data.name, expressions: { added: r.added, skipped: [...skipped, ...r.skipped] }, ...(cover_convert ? { cover_convert } : {}) });
 });
 // 狀態欄：角色編輯頁顯示「送給 AI 的狀態欄說明」大約多少 token（說明文字以 lib/status.js 為準）
 route('POST', '/api/status-note', async (req, res) => {
@@ -1519,28 +1655,30 @@ route('POST', '/api/characters/:id/expressions/zip', async (req, res, p, q) => {
 });
 route('PUT', '/api/characters/:id/expressions/rename', async (req, res, p) => {
   const { from, to } = await readJsonBody(req);
+  // 這個角色（或它所在的大世界）有對話正在生成：生成存檔時會把舊名稱蓋回去，先擋下
+  const worlds = store.listBigWorlds().filter(w => w.members.some(m => m.id === p.id));
+  if ([...jobs.values()].some(j => j.char_id === p.id || worlds.some(w => w.key === j.char_id)))
+    throw Object.assign(new Error('這個角色有對話正在生成，請等它完成再改表情的名稱'), { status: 409 });
   const r = expr.rename(charDirOf(p.id), String(from || ''), String(to || ''));
   updateDefaultExpr(p.id, String(from), r.name);
-  // 這個角色的對話裡記著舊名稱的狀態也跟著改（不然面板找不到圖，退回預設表情）；正在生成的對話略過，免得互相覆蓋
+  // 這個角色的對話裡記著舊名稱的狀態也跟著改（不然面板找不到圖，退回預設表情）。
+  // 不算對話有變動（touch: false）：對話清單的順序不變
   const old = String(from).toLowerCase();
   for (const c of store.listChats(p.id)) {
-    if (jobs.has(jobKey(p.id, c.id))) continue;
     const chat = store.getChat(p.id, c.id);
     let changed = false;
     for (const m of chat.messages) for (const s of Array.isArray(m.swipe_status) ? m.swipe_status : [])
       if (s && typeof s.expression === 'string' && s.expression.toLowerCase() === old) { s.expression = r.name; changed = true; }
-    if (changed) store.saveChat(p.id, chat);
+    if (changed) store.saveChat(p.id, chat, { touch: false });
   }
   // 這個角色所在的大世界：對話裡記著這個角色的表情（exprs[角色 id]）也跟著改
-  for (const w of store.listBigWorlds()) {
-    if (!w.members.some(m => m.id === p.id)) continue;
+  for (const w of worlds) {
     for (const c of store.listChats(w.key)) {
-      if (jobs.has(jobKey(w.key, c.id))) continue;
       const chat = store.getChat(w.key, c.id);
       let changed = false;
       for (const m of chat.messages) for (const s of Array.isArray(m.swipe_status) ? m.swipe_status : [])
         if (s?.exprs && typeof s.exprs[p.id] === 'string' && s.exprs[p.id].toLowerCase() === old) { s.exprs[p.id] = r.name; changed = true; }
-      if (changed) store.saveChat(w.key, chat);
+      if (changed) store.saveChat(w.key, chat, { touch: false });
     }
   }
   send(res, 200, { renamed: r.name, ...exprList(p.id) });
@@ -1712,7 +1850,34 @@ route('POST', '/api/characters/:id/chats/import', async (req, res, p, q) => {
   const buf = await readBody(req); // 上限 30 MB
   const into = q.get('into') || null;
   const { chat, replaced } = importSillyTavernChat(p.id, buf.toString('utf8'), into);
-  send(res, 200, { id: chat.id, title: chat.title, count: chat.messages.length, replaced });
+  // 很長的對話：舊訊息要整理進記憶的量很大時，回傳估算，讓你選要怎麼整理（見 import-memory）
+  let memory_plan = null;
+  try { memory_plan = importMemoryPlan(p.id, chat, true); } catch (e) { console.warn('[import]', e.message || e); }
+  send(res, 200, { id: chat.id, title: chat.title, count: chat.messages.length, replaced, memory_plan });
+});
+/**
+ * 匯入長對話後，舊訊息怎麼整理進記憶：
+ * all＝全部整理（馬上在背景開始）；recent＝只整理最近一段（更早的不整理、也不送給 AI）；none＝不整理（切點前的都不送給 AI）
+ */
+route('POST', '/api/characters/:id/chats/:chat/import-memory', async (req, res, p) => {
+  const { mode } = await readJsonBody(req);
+  if (!['all', 'recent', 'none'].includes(mode)) throw Object.assign(new Error('整理方式不對'), { status: 400 });
+  if (jobs.has(jobKey(p.id, p.chat))) throw Object.assign(new Error('這段對話正在生成中，請等它完成再選'), { status: 409 });
+  const chat = store.getChat(p.id, p.chat);
+  const plan = importMemoryPlan(p.id, chat);
+  if (!plan) return send(res, 200, { memory_updating: false });
+  if (mode !== 'all') {
+    // 跳過的部分：當成已經處理過（不整理，也移出提示詞）
+    const at = mode === 'none' ? plan.cut : (plan.recent || plan.all).from;
+    if (at > (chat.memory_upto || 0)) {
+      chat.memory_upto = at;
+      chat.memory_cut = Math.max(chat.memory_cut || 0, at);
+      store.saveChat(p.id, chat, { touch: false });
+    }
+  }
+  if (mode === 'none') return send(res, 200, { memory_updating: false });
+  compressChat(p.id, p.chat, plan.cut).catch(e => console.warn('[compress]', e.message || e));
+  send(res, 200, { memory_updating: true });
 });
 route('GET', '/api/characters/:id/chats/:chat/export', (req, res, p, q) => sendExport(res, exportChat(p.id, p.chat, q.get('format') || 'md')));
 // 瀏覽器下載（別台裝置、一般瀏覽器分頁用）：同一分鐘內再匯出時，瀏覽器會自己在後面加 (1)、(2)
@@ -1771,8 +1936,10 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
     throw Object.assign(new Error('這段對話在其他視窗有新的變動，為了不覆蓋掉它，這次的修改沒有存檔。已重新讀取最新內容，請再操作一次'), { status: 409, code: 'stale' });
   // 背景正在整理記憶時手動改記憶：整理完會用舊的記憶加新內容蓋回去，手動的修改會不見，所以先擋下
   // 更換名字也會改到記憶，一樣先擋下
-  if ((typeof body.memory === 'string' || body.rename_user) && (memJobs.has(jobKey(p.id, p.chat)) || compressJobs.has(jobKey(p.id, p.chat))))
+  if ((typeof body.memory === 'string' || 'memory_archive' in body || body.rename_user) && (memJobs.has(jobKey(p.id, p.chat)) || compressJobs.has(jobKey(p.id, p.chat))))
     throw Object.assign(new Error('記憶正在背景整理中，請等整理完成再編輯記憶'), { status: 409 });
+  // 記憶庫（記憶視窗按「儲存」、清空聊天時一起清空）：先檢查格式，不合格就整個不存
+  const arcIn = 'memory_archive' in body ? memlib.cleanArchive(body.memory_archive, chat.memory_archive) : null;
   // 更換這段對話的你：開場白依模板重新套用新名字；記憶與送給 AI 的那段聊天紀錄，只改使用者勾選的位置
   if (body.rename_user && typeof body.rename_user.from === 'string' && typeof body.rename_user.to === 'string') {
     if (jobs.has(jobKey(p.id, p.chat))) throw Object.assign(new Error('這段對話還在生成中，請等它完成或按「停止」再更換名字'), { status: 409 });
@@ -1784,24 +1951,43 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   const oldUpto = chat.memory_upto || 0;
   if (Array.isArray(body.messages)) { for (const m of body.messages) delete m.gen_pending; chat.messages = body.messages; } // 標記只由生成流程管理
   // 清空聊天：「訊息已刪除」的框一起清掉；其他整份換掉訊息的情況，框的位置不能超過訊息數
-  if (body.snapshot === 'clear') { delete chat.deleted; delete chat.memory_stale; }
-  else if (Array.isArray(body.messages)) clampDeleted(chat);
+  if (body.snapshot === 'clear') {
+    delete chat.deleted; delete chat.memory_stale;
+    // 清空聊天、保留記憶：記憶庫條目的來源訊息已經不在了，之後都可以回想
+    if (!arcIn) for (const e of chat.memory_archive || []) e.from = e.to = null;
+  } else if (Array.isArray(body.messages)) {
+    clampDeleted(chat);
+    const len = chat.messages.length;
+    memlib.shiftArchive(chat, v => Math.min(v, len)); // 整份換掉訊息：來源範圍不能超過訊息數
+  }
   if (typeof body.title === 'string') chat.title = body.title;
-  // 手動編輯記憶：改之前的內容留一版，可以「換回上一版」
+  // 手動編輯記憶、記憶庫：改之前的內容留一版（同一次儲存只留一版），可以「換回上一版」
+  const memChanged = typeof body.memory === 'string' && body.memory !== (chat.memory || '');
+  const arcChanged = arcIn && JSON.stringify(arcIn) !== JSON.stringify(chat.memory_archive || []);
+  if (memChanged || arcChanged) keepMemoryPrev(chat);
   if (typeof body.memory === 'string') {
-    if (body.memory !== (chat.memory || '')) keepMemoryPrev(chat);
     chat.memory = body.memory; chat.memory_updated = Date.now();
     delete chat.memory_partial; // 手動寫的記憶不是整理到一半的半成品
     delete chat.memory_stale; // 手動改過記憶：以你寫的為準，不再自動重新整理
   }
-  // 換回上一版記憶（和目前的互換，再按一次就換回來）
+  if (arcChanged) {
+    if (arcIn.length) chat.memory_archive = arcIn; else delete chat.memory_archive;
+    chat.memory_updated = Date.now();
+  }
+  // 換回上一版記憶（和目前的互換，再按一次就換回來）。舊的上一版沒有記憶庫時，記憶庫不動
   if (body.memory_restore_prev === true) {
     if (!chat.memory_prev) throw Object.assign(new Error('沒有上一版的記憶'), { status: 404 });
     if (memJobs.has(jobKey(p.id, p.chat)) || compressJobs.has(jobKey(p.id, p.chat)))
       throw Object.assign(new Error('記憶正在背景整理中，請等整理完成再換回上一版'), { status: 409 });
     const prev = chat.memory_prev;
-    chat.memory_prev = { text: chat.memory || '', upto: chat.memory_upto || 0, cut: chat.memory_cut || 0, time: chat.memory_updated || Date.now() };
+    chat.memory_prev = memorySnapshot(chat);
     chat.memory = prev.text; chat.memory_upto = Math.min(prev.upto || 0, chat.messages.length); chat.memory_cut = Math.min(prev.cut || 0, chat.messages.length);
+    if (Array.isArray(prev.archive)) {
+      const len = chat.messages.length;
+      chat.memory_archive = prev.archive;
+      memlib.shiftArchive(chat, v => Math.min(v, len));
+      if (!chat.memory_archive.length) delete chat.memory_archive;
+    }
     chat.memory_updated = Date.now();
     delete chat.memory_partial;
   }
@@ -1856,7 +2042,9 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   // 大世界：每輪最多幾位角色接話（null＝跟隨世界）
   if (body.max_replies === null) delete chat.max_replies;
   else if (Number.isInteger(body.max_replies)) chat.max_replies = Math.min(5, Math.max(1, body.max_replies));
-  if ('present' in body) chat.present = Array.isArray(body.present) ? body.present : null; // 清空聊天時重設在場角色
+  // 清空聊天時重設在場角色：只收角色 id 的字串（其他格式的略過）
+  if ('present' in body) chat.present = Array.isArray(body.present)
+    ? [...new Set(body.present.filter(x => typeof x === 'string' && /^[\w-]{1,80}$/.test(x)))].slice(0, 100) : null;
   const saved = store.saveChat(p.id, chat);
   // 整份換掉訊息時拿掉了已經整理進記憶的訊息（例如從較舊的回應重新生成、刪掉之後的訊息）：背景重新整理記憶。
   // 清空聊天時選了「保留記憶」就照使用者的意思不動
@@ -1914,11 +2102,15 @@ route('POST', '/api/characters/:id/chats/:chat/messages/:index/delete', async (r
   // 刪掉的訊息裡，前幾則已經整理進記憶／已經壓縮（還原時加回去）
   const span = v => Math.max(0, Math.min(k, (v || 0) - i));
   const mem = span(chat.memory_upto), cut = span(chat.memory_cut);
-  if (k > 1) store.snapshotChatToTrash(p.id, chat, '（刪除訊息前）');
+  // 一次刪好幾則：刪除前的完整對話留一份在垃圾桶，框只記它的位置（見 DELETED_KEEP 上面的說明）
+  const trash = k > 1 ? store.snapshotChatToTrash(p.id, chat, '（刪除訊息前）') : null;
+  // 記憶庫：會被移動的條目記下原本的來源範圍（還原時放回去，見 shiftOnInsert）
+  const arc = (chat.memory_archive || []).filter(e => e.from != null && e.to != null && e.to > i).map(e => [e.id, e.from, e.to]);
   const msgs = chat.messages.splice(i, k);
   shiftOnRemove(chat, i, k);
   if (String(p.id).startsWith('world-')) restorePresent(chat, false); // 大世界：在場角色回到剩下的最後一則訊息當時
-  const d = { id: crypto.randomBytes(6).toString('hex'), i, time: Date.now(), msgs, mem, cut };
+  const head = m => ({ role: m.role, content: String(m.content || '').slice(0, 300) });
+  const d = { id: crypto.randomBytes(6).toString('hex'), i, time: Date.now(), ...(trash ? { trash, from: i, n: k, head: head(msgs[0]) } : { msgs }), mem, cut, ...(arc.length ? { arc } : {}) };
   chat.deleted = [...(chat.deleted || []), d].slice(-DELETED_KEEP);
   const saved = store.saveChat(p.id, chat);
   // 刪掉的訊息已經整理進記憶：記憶的文字不會自己改掉，背景從頭重新整理
@@ -1935,6 +2127,7 @@ route('POST', '/api/characters/:id/chats/:chat/deleted/:did/restore', async (req
   const chat = await chatForMessageOp(p, body);
   const d = (chat.deleted || []).find(x => x.id === p.did);
   if (!d) throw Object.assign(new Error('找不到這筆刪除紀錄（可能已經關掉，或在其他視窗還原了）'), { status: 404 });
+  const msgs = deletedMsgs(d); // 先讀：垃圾桶裡的已經清掉時，什麼都不動
   const newer = newerThan(chat, d);
   let branch = null;
   // 要拿掉的新訊息裡有已經整理進記憶的：記憶也要重新整理
@@ -1947,7 +2140,6 @@ route('POST', '/api/characters/:id/chats/:chat/deleted/:did/restore', async (req
     for (const j of newer.reverse()) { chat.messages.splice(j, 1); shiftOnRemove(chat, j, 1); }
   }
   chat.deleted = chat.deleted.filter(x => x !== d);
-  const msgs = d.msgs.filter(store.isChatMessage);
   const at = Math.min(d.i, chat.messages.length);
   chat.messages.splice(at, 0, ...msgs);
   const gap = shiftOnInsert(chat, at, msgs.length, d);
@@ -2007,10 +2199,23 @@ route('GET', '/api/characters/:id/chats/:chat/books', (req, res, p) => {
     source: b._key === 'world' ? '世界專屬' : b._key.startsWith('emb:') ? '角色卡內嵌' : global.has(b._key.slice(2)) ? '全域' : '連結',
   })));
 });
-// 請 AI 整理記憶（full = 從頭重新整理）
+// 請 AI 整理記憶（full = 從頭重新整理；from = 只整理近期：從這則開始，更早還沒整理的跳過）
 route('POST', '/api/characters/:id/chats/:chat/memory', async (req, res, p) => {
-  const { full } = await readJsonBody(req);
-  send(res, 200, await summarizeChat(p.id, p.chat, { full: !!full }));
+  const { full, from } = await readJsonBody(req);
+  if (from != null && !(Number.isInteger(from) && from >= 0)) throw Object.assign(new Error('整理的起點不對'), { status: 400 });
+  send(res, 200, await summarizeChat(p.id, p.chat, { full: !!full, start: from || 0 }));
+});
+// 記憶視窗按「AI 整理新訊息」／「全部重新整理」之前：估算要呼叫幾次（ask＝量很大，先問你要怎麼整理）
+route('GET', '/api/characters/:id/chats/:chat/memory-plan', (req, res, p, q) => {
+  const full = q.get('full') === '1';
+  const owner = resolveOwner(p.id);
+  const chat = store.getChat(p.id, p.chat);
+  applyChatSettings(owner, chat); // 這段對話自己的上下文長度、回應長度
+  const to = chat.messages.length;
+  const start = full ? 0 : Math.min(chat.memory_upto || 0, to);
+  if (start >= to) return send(res, 200, { ask: false, total: to, all: null, recent: null });
+  const plan = summarizePlan(owner, chat, start, to, full ? '' : chat.memory || '');
+  send(res, 200, { ...plan, total: to, ask: plan.all.chunks >= IMPORT_ASK_CHUNKS });
 });
 route('DELETE', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   stopJobs(j => j.char_id === p.id && j.chat_id === p.chat);

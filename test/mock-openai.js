@@ -148,6 +148,20 @@ http.createServer((req, res) => {
       else sse({ choices: [{ delta: { content: out } }] });
       sse({ choices: [{ delta: {}, finish_reason: body.model === 'thinkorg' ? 'length' : 'stop' }] }); usageChunk(); res.write('data: [DONE]\n\n'); return res.end();
     }
+    // 記憶庫：整理記憶時照格式寫出核心記憶與條目（關鍵字故意混了角色名、你的名字、1 個字的、引號與各種分隔符號，測試整理規則）
+    if (body.model === 'archivist' && lastMsg.includes('[記憶庫]')) {
+      const out = '<memory>\nARC_MEM 旅人在黑貓酒館遇見了艾迪娜。\n</memory>\n<archive>\n'
+        + '## 雨夜初遇\n關鍵字：雨夜、「黑貓酒館」, 艾迪娜，旅人、劍\n旅人在雨夜躲進黑貓酒館，和老闆聊起一只銀色懷錶。\n'
+        + '## 懷錶的主人\n關鍵字：銀色懷錶，老鐘匠\n老鐘匠說，這只懷錶屬於他失蹤多年的女兒。\n'
+        + '## \n關鍵字：沒有標題\n這則沒有標題，要略過。\n</archive>';
+      sse({ choices: [{ delta: { content: out } }] }); sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }); usageChunk(); res.write('data: [DONE]\n\n'); return res.end();
+    }
+    // 整理記憶的回覆被截斷：memtrunc＝記憶寫到一半；memtrunc-arc＝記憶寫完、記憶庫的最後一則寫到一半
+    if ((body.model === 'memtrunc' || body.model === 'memtrunc-arc') && lastMsg.includes('[目前的記憶]')) {
+      const out = body.model === 'memtrunc' ? (lastMsg.includes('[記憶庫]') ? '<memory>\n半截的記憶' : '半截的記憶')
+        : '<memory>\n完整的新記憶\n</memory>\n<archive>\n## 寫完的條目\n關鍵字：銀色懷錶\n內容完整\n## 寫到一半\n關鍵字：老鐘';
+      sse({ choices: [{ delta: { content: out } }] }); sse({ choices: [{ delta: {}, finish_reason: 'length' }] }); usageChunk(); res.write('data: [DONE]\n\n'); return res.end();
+    }
     // 狀態欄：思考裡的假標籤＋正文最後的狀態（標籤拆在兩段送出）；只寫部分欄位；寫到一半被截斷
     const STATUS_PARTS = {
       status: ['<thinking>想一下 <status>[角色]\n心情：假的</status></thinking>', '好的，我們出發吧。', '\n<sta', 'tus>\n[角色]\n心情： 緊張但期待\n好感度：35\n[玩家]\n- HP:92\n不存在的欄位：x\n</status>'],

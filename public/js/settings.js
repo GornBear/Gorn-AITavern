@@ -535,7 +535,16 @@ async function openSettings() {
           [[20, '20%'], [30, '30%'], [35, '35%（建議）'], [40, '40%'], [50, '50%']]))),
       h('p', { class: 'muted small-note' }, '「可用空間」是上下文長度扣掉回應、系統提示、角色設定與記憶之後，留給聊天紀錄的部分。超過門檻時，較舊的對話會整理進記憶，然後不再送出原文，只保留最近一段（切在你的發言前面，不會把一組問答拆開）；被移出的對話一定已經在記憶裡。一次壓一大批，之後好一陣子提示詞開頭都不變，快取可以重用。壓縮會另外呼叫 AI（使用目前的模型），通常在回應完成後於背景進行；存檔裡的原文都會保留。token 估算會用 API 回報的實際用量自動校正。'),
       h('label', {}, h('span', {}, '整理記憶用的指令（{{char}}、{{user}} 可用）'), f.mem_prompt = h('textarea', { rows: 8, value: s.memory_prompt })),
-      h('p', { class: 'muted small-note' }, '在對話頁按「記憶」可以檢視、手動修改或立即整理。關閉自動壓縮時，聊天紀錄太長就只會依上下文長度裁掉最舊的部分。')),
+      h('p', { class: 'muted small-note' }, '在對話頁按「記憶」可以檢視、手動修改或立即整理。關閉自動壓縮時，聊天紀錄太長就只會依上下文長度裁掉最舊的部分。'),
+      // 記憶庫：整理記憶時一起把舊對話的細節存成條目，對話提到關鍵字時才回想（lib/memory.js）
+      h('label', { class: 'check' }, f.archive_on = h('input', { type: 'checkbox', checked: s.archive_enabled !== false }), '記憶庫：整理記憶時，把舊對話的細節另外存成一則一則的條目，對話提到時再回想'),
+      h('div', { class: 'row' },
+        h('label', {}, h('span', {}, '每次回想最多放多少 tokens'), f.archive_tokens = optSel(s.archive_tokens ?? 1500,
+          [[500, '500'], [1000, '1000'], [1500, '1500（建議）'], [2000, '2000'], [3000, '3000'], [4000, '4000'], [6000, '6000'], [8000, '8000']])),
+        h('label', {}, h('span', {}, '比對最近幾則訊息'), f.archive_scan = optSel(s.archive_scan ?? 4,
+          [[2, '2 則'], [4, '4 則（建議）'], [6, '6 則'], [8, '8 則'], [12, '12 則']]))),
+      h('p', { class: 'muted small-note' }, '記憶只有一份、有長度上限，長篇劇情早期的細節會被精簡掉。記憶庫把每段舊對話的細節存成條目（標題、關鍵字、內容），平常不送給 AI；最近幾則訊息提到條目的關鍵字時，才放在聊天紀錄後面讓 AI 回想，不用另外呼叫 AI，也不影響提示詞開頭的快取。'
+        + '有記憶庫的對話，聊天紀錄會固定讓出上面設定的空間給回想。整理時記錄員會多寫一些內容（只在壓縮或手動整理時）；模型沒照格式寫時，就和沒有記憶庫時一樣只更新記憶。在對話頁的「記憶 → 記憶庫」可以檢視與修改條目。')),
     h('fieldset', {}, h('legend', {}, '全域世界書（對所有角色生效）'),
       worldChecks.length ? worldChecks : h('p', { class: 'muted' }, '尚無世界書，可在「世界書」中建立或匯入。')),
     resetRow(async () => {
@@ -547,6 +556,7 @@ async function openSettings() {
       f.history_cap_char.value = String(d.history_cap_char); f.history_cap_world.value = String(d.history_cap_world);
       f.compress_threshold.value = String(d.compress_threshold); f.compress_keep.value = String(d.compress_keep);
       f.mem_prompt.value = d.memory_prompt;
+      f.archive_on.checked = d.archive_enabled; f.archive_tokens.value = String(d.archive_tokens); f.archive_scan.value = String(d.archive_scan);
       for (const l of worldChecks) $('input', l).checked = false;
       toast('已填入預設值：按「儲存設定」才會保存，按「還原」可以取消', false, 6000);
     }));
@@ -843,6 +853,7 @@ async function openSettings() {
       keep_status: Math.max(3, +f.keep_status.value || 3),
       memory_enabled: f.mem_on.checked, memory_auto: f.mem_auto.checked,
       memory_prompt: f.mem_prompt.value,
+      archive_enabled: f.archive_on.checked, archive_tokens: +f.archive_tokens.value, archive_scan: +f.archive_scan.value,
       world_ids: worldChecks.map(l => $('input', l)).filter(i => i.checked).map(i => i.value),
       appearance: { ...ap },
     };

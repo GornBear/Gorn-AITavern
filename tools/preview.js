@@ -1,8 +1,9 @@
-// 開發用的預覽伺服器（.claude/launch.json 用）：埠 8123，資料放在 data/preview/，不會動到真正的 userdata/、
-// 也不會和平常用的 8000 搶埠。要換位置可以自己設定 PORT、TAVERN_DATA_DIR、TAVERN_CONFIG、TAVERN_WINDOW_FILE
+// 開發用的預覽伺服器（.claude/launch.json 用）：埠 8123，資料放在系統的暫存資料夾（ai-tavern-preview），
+// 不會動到真正的 userdata/、不會在專案資料夾裡留下預覽資料，也不會和平常用的 8000 搶埠。
+// 要換位置可以設定 TAVERN_PREVIEW_DIR（整個資料夾），或個別設定 PORT、TAVERN_DATA_DIR、TAVERN_CONFIG、TAVERN_WINDOW_FILE
 'use strict';
 const path = require('path');
-const dir = path.join(__dirname, '..', 'data', 'preview');
+const dir = process.env.TAVERN_PREVIEW_DIR || path.join(require('os').tmpdir(), 'ai-tavern-preview');
 process.env.PORT ||= '8123';
 process.env.TAVERN_DATA_DIR ||= path.join(dir, 'userdata');
 process.env.TAVERN_CONFIG ||= path.join(dir, 'config.json');

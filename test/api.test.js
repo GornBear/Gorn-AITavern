@@ -241,6 +241,200 @@ function rawReq(method, url, headers = {}, body) {
   ok(!r.data.messages[0].content.includes('[長期記憶'), '關閉記憶後不放進提示詞');
   await j('PUT', '/api/settings', { memory_enabled: true });
 
+  // ===== 記憶庫（docs/記憶庫設計稿.md） =====
+  {
+    const mem = require(path.join(PROJ, 'lib/memory.js'));
+    const { buildPrompt, estimateTokens } = require(path.join(PROJ, 'lib/prompt.js'));
+    // --- 解析記錄員的輸出 ---
+    let pr = mem.parseRecorderOutput('<memory>\n核心\n</memory>\n<archive>\n## 「初遇」\n關鍵字：雨夜、黑貓酒館, 艾迪娜，劍；/x+/\n內容一\n第二行\n### 第二則\n- 關鍵字: 懷錶\n內容二\n</archive>', { names: ['艾迪娜', '旅人'] });
+    ok(pr.memory === '核心' && pr.entries.length === 2 && pr.entries[0].title === '初遇' && pr.entries[0].content === '內容一\n第二行'
+      && JSON.stringify(pr.entries[0].keys) === '["雨夜","黑貓酒館"]' && JSON.stringify(pr.entries[1].keys) === '["懷錶"]',
+    '記憶庫解析：核心記憶與條目分開；關鍵字去掉角色名、1 個字的與正規表示式，各種分隔符號都認得', JSON.stringify(pr));
+    pr = mem.parseRecorderOutput('只寫了記憶，沒照格式');
+    ok(pr.memory === '只寫了記憶，沒照格式' && !pr.entries.length, '記憶庫解析：沒有 <memory> 時整段當記憶（和以前一樣）、不產生條目');
+    pr = mem.parseRecorderOutput('前言<archive>\n## 甲\n關鍵字：AA\n內容\n</archive>\n記憶本體');
+    ok(pr.memory === '前言\n記憶本體' && pr.entries.length === 1, '記憶庫解析：沒有 <memory>、有 <archive>：拿掉條目那段，其餘當記憶', JSON.stringify(pr));
+    const trunc = '<memory>核心</memory><archive>\n## 甲\n關鍵字：AA\n完整的\n## 乙\n關鍵字：BB\n寫到一半';
+    ok(mem.parseRecorderOutput(trunc, { truncated: true }).entries.map(e => e.title).join() === '甲' && mem.parseRecorderOutput(trunc).entries.length === 2,
+      '記憶庫解析：回應被截斷時，沒寫完的最後一則略過（沒被截斷時照收）');
+    ok(mem.parseRecorderOutput(trunc, { truncated: true }).complete === true && mem.parseRecorderOutput('<memory>\n寫到一半', { truncated: true }).complete === false
+      && mem.parseRecorderOutput('沒照格式寫到一半', { truncated: true }).complete === false && mem.parseRecorderOutput('<memory>\n寫到一半').complete === true
+      && mem.parseRecorderOutput('記憶本體\n<archive>\n## 甲\n關鍵字：AA\n寫到一', { truncated: true }).complete === true
+      && mem.parseRecorderOutput('<memory>核心</memory><archive>\n## 甲\n關鍵字：AA\n完整的\n## 乙\n關鍵字：BB', { truncated: true }).entries.map(e => e.title).join() === '甲',
+    '記憶庫解析：被截斷時，記憶有寫完（</memory> 或截斷在 <archive> 裡）才算完整；沒被截斷一律完整');
+    ok(mem.parseRecorderOutput('<memory>核心</memory><archive>\n## 只有標題\n## \n關鍵字：AA\n沒標題\n</archive>').entries.length === 0, '記憶庫解析：沒有內容、沒有標題的條目略過');
+    ok(mem.archiveNote(['艾迪娜', '旅人', '']).includes('不要用「艾迪娜」「旅人」這些名字'), '記憶庫格式說明：列出不要當關鍵字的名字');
+    const note = mem.archiveNote([]);
+    ok(note.includes('一次通常 1～4 則') && note.includes('道別') && note.includes('角色的職業、常待的地點'),
+      '記憶庫格式說明：一整段場景寫一則、日常寒暄不寫、不用故事裡一直出現的詞當關鍵字');
+    ok(JSON.stringify(mem.cleanAutoKeys('咖啡館、占卜、霜港、銀鷗號、Crystal', [], '她在十字路口開了一間咖啡館，擅長占卜，桌上有 crystal ball')) === '["霜港","銀鷗號"]',
+      '記憶庫關鍵字：出現在角色卡設定裡的詞（故事背景，每則訊息都會提到）不用，大小寫不分');
+    ok(JSON.stringify(mem.cleanAutoKeys('王都、黑森林、艾迪娜、王都', ['艾迪娜'], '王國有王都與黑森林')) === '["王都","黑森林"]',
+      '記憶庫關鍵字：設定文字把關鍵字全部濾光時保留原本的（名字、重複的照樣去掉），不會變成永遠回想不到');
+    pr = mem.parseRecorderOutput('<memory>核心</memory><archive>\n## 甲\n關鍵字：咖啡館、霜港\n內容\n</archive>', { common: '咖啡館的老闆' });
+    ok(JSON.stringify(pr.entries[0]?.keys) === '["霜港"]', '記憶庫解析：關鍵字也套用角色卡設定的過濾', JSON.stringify(pr));
+    // --- 手動編輯的檢查 ---
+    const old = [{ id: 'a1', title: '甲', keys: ['AA'], content: '內容', from: 0, to: 4, time: 1, enabled: true, manual: false }];
+    let ca = mem.cleanArchive([{ id: 'a1', title: '甲', keys: 'AA', content: '內容', from: 99, to: 99, enabled: false }, { title: '新的', keys: ['BB', 'bb', 'CC'], content: '手寫' }], old);
+    ok(ca[0].from === 0 && ca[0].to === 4 && ca[0].manual === false && ca[0].enabled === false && ca[1].from === null && ca[1].manual === true && ca[1].id && JSON.stringify(ca[1].keys) === '["BB","CC"]',
+      '記憶庫檢查：原本的條目沿用來源範圍（畫面不能改）、只改開關不算修改；新條目沒有來源、標成手動', JSON.stringify(ca));
+    ca = mem.cleanArchive([{ id: 'a1', title: '甲改', keys: ['AA'], content: '內容' }], old);
+    ok(ca[0].manual === true && ca[0].from === 0, '記憶庫檢查：改了標題、關鍵字或內容就標成手動（全部重新整理時保留）');
+    const thrown = f => { try { f(); return null; } catch (e) { return e.status; } };
+    ok(thrown(() => mem.cleanArchive([{ title: '', content: 'x' }])) === 400 && thrown(() => mem.cleanArchive([{ title: 'x', content: ' ' }])) === 400
+      && thrown(() => mem.cleanArchive('x')) === 400 && thrown(() => mem.cleanArchive([{ title: 'x', content: 'y', keys: Array.from({ length: 21 }, (_, i) => 'k' + i) }])) === 400,
+    '記憶庫檢查：沒有標題、沒有內容、格式不對、關鍵字太多時拒絕');
+    // --- 回想：挑選、排序、預算、位置 ---
+    const card = { name: '測試角色', description: '設定' };
+    const hist = [{ role: 'user', content: '說到甲和乙', idx: 5 }];
+    const st = { memory_enabled: true, archive_enabled: true, archive_tokens: 1500, archive_scan: 4, context_tokens: 8000, max_tokens: 100, main_prompt: 'SYS' };
+    const arc = [
+      { id: 'A', title: 'A條', keys: ['甲'], content: '內容A', from: 0, to: 2 },
+      { id: 'B', title: 'B條', keys: ['甲', '乙'], content: '內容B', from: 2, to: 4 },
+      { id: 'C', title: 'C條', keys: ['甲'], content: '內容C', from: 0, to: 2, enabled: false },
+      { id: 'D', title: 'D條', keys: ['甲'], content: '內容D', from: 4, to: 8 }, // 來源還在聊天紀錄裡（第 5 則開始送）
+      { id: 'E', title: 'E條', keys: ['丙'], content: '內容E', from: null, to: null },
+    ];
+    let bp = buildPrompt({ card, history: hist, settings: st, books: [], memory: '核心', archive: arc });
+    ok(bp.info.recalled.map(e => e.id).join() === 'A,B' && bp.messages.at(-1).content.includes('【A條】內容A\n【B條】內容B') && !bp.messages[0].content.includes('【A條】'),
+      '記憶庫回想：關鍵字命中才送；停用的、來源還在聊天紀錄裡的不送；放在聊天紀錄之後、依時間順序', JSON.stringify(bp.info.recalled));
+    const room = estimateTokens('【B條】內容B') + estimateTokens(bp.messages.at(-1).content.split('\n')[0]);
+    bp = buildPrompt({ card, history: hist, settings: { ...st, archive_tokens: room }, books: [], memory: '核心', archive: arc });
+    ok(bp.info.recalled.map(e => e.id).join() === 'B', '記憶庫回想：放不下時，命中關鍵字多的優先', JSON.stringify(bp.info.recalled));
+    const none = buildPrompt({ card, history: [{ role: 'user', content: '無關', idx: 5 }], settings: st, books: [], memory: '核心', archive: arc });
+    const hit = buildPrompt({ card, history: hist, settings: st, books: [], memory: '核心', archive: arc });
+    ok(!none.info.recalled.length && none.info.archive_reserve > 0 && none.info.history_budget === hit.info.history_budget,
+      '記憶庫回想：沒命中時不加；聊天紀錄的空間固定預留，觸發幾則都一樣', `${none.info.history_budget} / ${hit.info.history_budget}`);
+    const empty = buildPrompt({ card, history: hist, settings: st, books: [], memory: '核心', archive: [] });
+    const noArc = buildPrompt({ card, history: hist, settings: st, books: [], memory: '核心' });
+    const off = buildPrompt({ card, history: hist, settings: { ...st, archive_enabled: false }, books: [], memory: '核心', archive: arc });
+    ok(JSON.stringify(empty.messages) === JSON.stringify(noArc.messages) && JSON.stringify(off.messages) === JSON.stringify(noArc.messages)
+      && empty.info.history_budget === noArc.info.history_budget && off.info.archive_reserve === 0,
+    '記憶庫是空的、或關閉記憶庫時：提示詞和沒有記憶庫時一字不差、不預留空間');
+
+    // --- 整理記憶時產生條目（端對端） ---
+    await j('PUT', '/api/settings', { openai: { model: 'archivist' } });
+    const ac = (await j('POST', `/api/characters/${id}/chats`, {})).data;
+    const aurl = `/api/characters/${id}/chats/${ac.id}`;
+    for (const t of ['我推開黑貓酒館的門', '外面下著大雨', '老闆在擦杯子']) await j('POST', `${aurl}/messages`, { content: t });
+    let an = (await j('GET', aurl)).data.messages.length;
+    r = await j('POST', `${aurl}/memory`, {});
+    const areq = lastReq().messages[1].content;
+    ok(r.status === 200 && r.data.memory === 'ARC_MEM 旅人在黑貓酒館遇見了艾迪娜。' && r.data.memory_archive?.length === 2,
+      '整理記憶：核心記憶與記憶庫條目分開存（沒有標題的略過）', JSON.stringify(r.data.memory_archive));
+    const [e1, e2] = r.data.memory_archive || [];
+    ok(e1 && e1.title === '雨夜初遇' && JSON.stringify(e1.keys) === '["雨夜","黑貓酒館"]' && e1.from === 0 && e1.to === an && e1.manual === false && e1.enabled === true && e2?.title === '懷錶的主人',
+      '整理記憶：條目記下來源範圍；關鍵字去掉角色名、你的名字與 1 個字的', JSON.stringify(e1));
+    ok(areq.includes('[記憶庫]') && areq.includes('也不要用「艾迪娜」「旅人」這些名字') && areq.trim().endsWith('只有人名、地名等專有名詞可以保留原文。'),
+      '整理記憶：格式說明由程式附加在最後（語言提醒之前）');
+    {
+      // 角色卡的設定裡寫了「雨夜」：記錄員寫的這個關鍵字不用（卡片改回原狀，不影響後面的測試）
+      const card0 = (await j('GET', `/api/characters/${id}`)).data.data;
+      await j('PUT', `/api/characters/${id}`, { data: { ...card0, scenario: `${card0.scenario || ''}故事總是發生在雨夜` } });
+      const bc = (await j('POST', `/api/characters/${id}/chats`, {})).data;
+      const burl = `/api/characters/${id}/chats/${bc.id}`;
+      await j('POST', `${burl}/messages`, { content: '我推開黑貓酒館的門' });
+      const br = await j('POST', `${burl}/memory`, {});
+      await j('PUT', `/api/characters/${id}`, { data: card0 });
+      await j('DELETE', burl);
+      ok(JSON.stringify(br.data.memory_archive?.[0]?.keys) === '["黑貓酒館"]', '整理記憶：出現在角色卡設定裡的關鍵字不用', JSON.stringify(br.data.memory_archive?.[0]));
+    }
+    // 回想：來源還在聊天紀錄裡時不送；壓縮之後（切點移到條目後面）才回想
+    await j('POST', `${aurl}/messages`, { content: '那只銀色懷錶還在嗎？' });
+    r = await j('POST', '/api/prompt-preview', { char_id: id, chat_id: ac.id });
+    ok(!r.data.info.recalled.length && r.data.info.archive_reserve > 0, '記憶庫回想：條目的來源還在聊天紀錄裡時不重複送', JSON.stringify(r.data.info.recalled));
+    await j('PUT', aurl, { memory_cut: an });
+    r = await j('POST', '/api/prompt-preview', { char_id: id, chat_id: ac.id });
+    {
+      const pm = r.data.messages;
+      const ri = pm.findIndex(m => m.content.includes('[相關的過去片段'));
+      ok(r.data.info.recalled.map(e => e.title).join() === '懷錶的主人' && ri > pm.findLastIndex(m => m.role === 'user') && pm[ri].content.includes('【懷錶的主人】'),
+        '記憶庫回想：壓縮掉的部分，提到關鍵字時放在聊天紀錄之後', JSON.stringify(r.data.info.recalled));
+    }
+    await j('PUT', '/api/settings', { openai: { model: 'mock-a' } });
+    ev = await gen({ char_id: id, chat_id: ac.id, mode: 'normal', user_message: '老鐘匠後來怎麼了' });
+    const gm = lastReq().messages;
+    ok(ev.find(e => e.type === 'start').info.recalled.length === 1 && gm.some((m, k) => k > 0 && m.content.includes('【懷錶的主人】')) && !gm[0].content.includes('【懷錶的主人】'),
+      '記憶庫回想：生成時一樣送出，提示詞開頭不變', JSON.stringify(ev.find(e => e.type === 'start').info.recalled));
+
+    // --- 手動編輯、上一版、全部重新整理 ---
+    let cur = (await j('GET', aurl)).data;
+    const edited = cur.memory_archive.map((e, k) => (k === 0 ? { ...e, content: e.content + '（我補充的）' } : e));
+    r = await j('PUT', aurl, { memory_archive: [...edited, { title: '手寫的條目', keys: ['秘密'], content: '只有我知道的事' }] });
+    ok(r.status === 200 && r.data.memory_archive.length === 3 && r.data.memory_archive[0].manual === true && r.data.memory_archive[0].from === 0
+      && r.data.memory_archive[2].title === '手寫的條目' && r.data.memory_archive[2].from === null && r.data.memory_prev?.archive?.length === 2,
+    '記憶庫手動編輯：改過的標成手動、新增的排最後；改之前的整份留在上一版', JSON.stringify(r.data.memory_archive.map(e => [e.title, e.manual, e.from])));
+    ok((await j('PUT', aurl, { memory_archive: [{ title: '', content: 'x' }] })).status === 400, '記憶庫手動編輯：格式不對時整個不存（400）');
+    await j('PUT', '/api/settings', { openai: { model: 'archivist' } });
+    r = await j('POST', `${aurl}/memory`, { full: true });
+    const titles = (r.data.memory_archive || []).map(e => e.title);
+    ok(titles.length === 4 && titles.filter(t => t === '雨夜初遇').length === 2 && titles.includes('手寫的條目') && r.data.memory_archive.some(e => e.content.includes('（我補充的）')),
+      '全部重新整理：AI 寫的條目重建，你改過、新增的條目保留', JSON.stringify(titles));
+    ok(r.data.memory_prev?.archive?.length === 3, '全部重新整理：整理前的記憶庫留在上一版');
+    r = await j('PUT', aurl, { memory_restore_prev: true });
+    ok(r.data.memory_archive?.length === 3 && r.data.memory_prev?.archive?.length === 4, '換回上一版：記憶庫一起換（再按一次換回來）');
+    await j('PUT', '/api/settings', { openai: { model: 'mock-a' } });
+
+    // --- 刪除、還原訊息：來源範圍跟著移 ---
+    cur = (await j('GET', aurl)).data;
+    const before = cur.memory_archive.find(e => e.title === '懷錶的主人');
+    r = await j('POST', `${aurl}/messages/0/delete`, { base_ver: cur.msg_ver });
+    let moved = r.data.chat.memory_archive.find(e => e.id === before.id);
+    ok(moved.from === 0 && moved.to === before.to - 1, '刪除訊息：記憶庫條目的來源範圍跟著往前移', JSON.stringify([before.from, before.to, moved.from, moved.to]));
+    r = await j('POST', `${aurl}/deleted/${r.data.chat.deleted.at(-1).id}/restore`, { base_ver: r.data.chat.msg_ver });
+    moved = r.data.chat.memory_archive.find(e => e.id === before.id);
+    ok(moved.from === before.from && moved.to === before.to, '還原訊息：來源範圍移回原本的位置', JSON.stringify([moved.from, moved.to]));
+    // 分支：記憶庫一起帶過去
+    cur = (await j('GET', aurl)).data;
+    const br = (await j('POST', `/api/characters/${id}/chats`, { branch_from: ac.id, upto: cur.messages.length - 1 })).data;
+    ok(br.memory_archive?.length === cur.memory_archive.length, '分支：記憶庫一起帶過去');
+    await j('DELETE', `/api/characters/${id}/chats/${br.id}`);
+    // 更換名字：記憶庫條目的內容也列進去勾選
+    r = await j('POST', `${aurl}/rename-preview`, { from: '旅人', to: '行者' });
+    const arcHits = r.data.items.filter(x => x.i === -2);
+    ok(arcHits.length >= 1 && arcHits.every(x => x.a && x.f && x.t), '更換名字：記憶庫的條目也列出來', JSON.stringify(arcHits[0]));
+    r = await j('PUT', aurl, { rename_user: { from: '旅人', to: '行者', edits: arcHits.map(x => ({ i: x.i, a: x.a, f: x.f, at: x.at })) } });
+    ok(r.data.memory_archive.every(e => !e.content.includes('旅人')) && r.data.memory_archive.some(e => e.content.includes('行者')), '更換名字：勾選的記憶庫位置換成新名字');
+    // 清空聊天：保留記憶時條目的來源清掉（之後都可以回想）；一起清空時記憶庫也清空
+    cur = (await j('GET', aurl)).data;
+    r = await j('PUT', aurl, { messages: cur.messages.slice(0, 1), base_ver: cur.msg_ver, memory_upto: 1, memory_cut: 0, snapshot: 'clear' });
+    ok(r.data.memory_archive.length === 3 && r.data.memory_archive.every(e => e.from === null && e.to === null), '清空聊天、保留記憶：記憶庫條目保留，來源範圍清掉');
+    r = await j('PUT', aurl, { messages: r.data.messages, base_ver: r.data.msg_ver, memory: '', memory_archive: [], memory_upto: 0, memory_cut: 0, snapshot: 'clear' });
+    ok(!('memory_archive' in r.data) && !r.data.memory, '清空聊天、一起清空：記憶庫也清空');
+    // 關閉記憶庫：整理時不要求格式、不新增條目
+    await j('PUT', '/api/settings', { archive_enabled: false, openai: { model: 'archivist' } });
+    await j('POST', `${aurl}/messages`, { content: '關閉記憶庫之後的訊息' });
+    r = await j('POST', `${aurl}/memory`, {});
+    ok(!lastReq().messages[1].content.includes('[記憶庫]') && !r.data.memory_archive, '關閉記憶庫：整理記憶時不要求條目、也不新增');
+    // 整理記憶的回覆被截斷、記憶沒寫完：原本的記憶與進度都不動
+    {
+      const keep = (await j('GET', aurl)).data;
+      await j('POST', `${aurl}/messages`, { content: '截斷測試的訊息' });
+      await j('PUT', '/api/settings', { openai: { model: 'memtrunc' } });
+      r = await j('POST', `${aurl}/memory`, {});
+      let after = (await j('GET', aurl)).data;
+      ok(r.status >= 400 && /被截斷/.test(r.data.error) && after.memory === keep.memory && after.memory_upto === keep.memory_upto && keep.memory,
+        '整理記憶被截斷（關閉記憶庫）：不存半截的記憶、進度不前進', r.data.error);
+      await j('PUT', '/api/settings', { archive_enabled: true });
+      r = await j('POST', `${aurl}/memory`, {});
+      after = (await j('GET', aurl)).data;
+      ok(r.status >= 400 && /被截斷/.test(r.data.error) && after.memory === keep.memory && after.memory_upto === keep.memory_upto && !after.memory_archive?.length,
+        '整理記憶被截斷（記憶庫）：<memory> 沒寫完就不存、也不新增條目', r.data.error);
+      await j('PUT', '/api/settings', { openai: { model: 'memtrunc-arc' } });
+      r = await j('POST', `${aurl}/memory`, {});
+      ok(r.status === 200 && r.data.memory === '完整的新記憶' && r.data.memory_upto === after.messages.length && r.data.memory_archive?.map(e => e.title).join() === '寫完的條目',
+        '整理記憶被截斷在記憶庫裡：記憶寫完了照存，沒寫完的條目略過', JSON.stringify(r.data.memory_archive));
+      await j('PUT', '/api/settings', { archive_enabled: false });
+    }
+    await j('PUT', '/api/settings', { archive_enabled: true, openai: { model: 'mock-a' } });
+    // 設定的檢查
+    ok((await j('PUT', '/api/settings', { archive_tokens: 100 })).status === 400 && (await j('PUT', '/api/settings', { archive_scan: 1.5 })).status === 400
+      && (await j('PUT', '/api/settings', { archive_enabled: 'yes' })).status === 400, '記憶庫設定：超出範圍、格式不對時拒絕');
+    const ds = (await j('GET', '/api/settings/defaults')).data;
+    ok(ds.archive_enabled === true && ds.archive_tokens === 1500 && ds.archive_scan === 4, '記憶庫預設開啟、每次回想 1500 tokens、比對最近 4 則');
+    await j('DELETE', aurl);
+  }
+
   // ===== 新對話與清空不會消失；刪除才會 =====
   let n1 = (await j('POST', `/api/characters/${id}/chats`, {})).data;
   let n2 = (await j('POST', `/api/characters/${id}/chats`, {})).data;
@@ -2258,6 +2452,17 @@ function rawReq(method, url, headers = {}, body) {
     ok(xc.has_cover && fs.readFileSync(path.join(path.dirname(exDir(ir.data.id)), 'cover.png')).equals(ICON) && xc.expressions.map(e => e.name).sort().join() === ['joy', 'shy', '驚訝'].sort().join()
       && !('assets' in xc.data), '匯入 .charx：icon（main）當封面；卡片資料不留 assets', JSON.stringify(xc.expressions));
     await j('DELETE', `/api/characters/${ir.data.id}`);
+    // 封面是 WebP（RisuAI 常見）：回傳 cover_convert，讓瀏覽器轉成 PNG 再存；不是圖片的照樣略過
+    ir = await imp(zip([{ name: 'card.json', data: Buffer.from(JSON.stringify(v3('卡W', [{ type: 'icon', uri: 'embeded://assets/icon/main.webp', name: 'main', ext: 'webp' }]))) },
+      { name: 'assets/icon/main.webp', data: WEBP }]));
+    ok(ir.status === 200 && ir.data.cover_convert === `data:image/webp;base64,${WEBP.toString('base64')}` && !ir.data.expressions.skipped.length
+      && /fileToCover\(blob/.test(fs.readFileSync(path.join(PROJ, 'public/js/world.js'), 'utf8')),
+    '匯入 .charx：WebP 封面交給瀏覽器轉成 PNG（不再直接略過）', JSON.stringify(ir.data).slice(0, 200));
+    await j('DELETE', `/api/characters/${ir.data.id}`);
+    ir = await imp(zip([{ name: 'card.json', data: Buffer.from(JSON.stringify(v3('卡T', [{ type: 'icon', uri: 'embeded://assets/icon/main.png', name: 'main', ext: 'png' }]))) },
+      { name: 'assets/icon/main.png', data: Buffer.from('不是圖片的內容不是圖片的內容') }]));
+    ok(ir.status === 200 && !ir.data.cover_convert && ir.data.expressions.skipped.some(s => s.file === '封面'), '匯入 .charx：封面不是圖片時略過並說明', JSON.stringify(ir.data.expressions));
+    await j('DELETE', `/api/characters/${ir.data.id}`);
     // PNG／JSON 的 V3 卡：data: 的 emotion 一樣匯入，封面照舊用 PNG 本身
     const pcard = v3('卡P', [{ type: 'emotion', uri: `data:image/png;base64,${PNG.toString('base64')}`, name: 'sad', ext: 'png' }]);
     const pbuf = require(path.join(PROJ, 'lib/png.js')).embedCard(ICON, { spec: 'chara_card_v2', data: { name: '卡P' } }, pcard);
@@ -2332,9 +2537,10 @@ function rawReq(method, url, headers = {}, body) {
     r = await j('PUT', `${curl2}/status`, { member: 'nobody', char: { f1: 'x' } });
     ok(r.status === 400, '大世界手動編輯：不在世界裡的角色回 400', r.status);
     // 表情改名：大世界對話裡記著這個角色的表情也跟著改
+    const updBefore = (await j('GET', curl)).data.updated;
     await j('PUT', `/api/characters/${cb.id}/expressions/rename`, { from: 'sad', to: 'sadness' });
     c = (await j('GET', curl)).data;
-    ok(st.worldCurrentStatus(c.messages).exprs[cb.id] === 'sadness', '表情改名：大世界對話裡的表情也換成新名稱');
+    ok(st.worldCurrentStatus(c.messages).exprs[cb.id] === 'sadness' && c.updated === updBefore, '表情改名：大世界對話裡的表情也換成新名稱，對話的更新時間不變（清單順序不亂）');
     // 沒有欄位、沒有表情的世界：不加狀態欄說明
     ok(st.worldStatusNote({ char_fields: [], user_fields: [] }, null, [{ id: 'x', name: 'X', exprs: [] }]) === '', '沒有欄位也沒有表情的世界：不加狀態欄說明');
     // 解析的細節：旁白沒有分區標題的角色欄位略過、不認得的角色略過
@@ -2542,6 +2748,18 @@ function rawReq(method, url, headers = {}, body) {
       for (let i = 0; i < 5; i++) await login('111111');
       rr = await login('135790');
       ok(rr.status === 429, '區網：連續錯 5 次後暫時鎖住（正確的存取碼也要等）', rr.status);
+      {
+        // 很多位址輪流亂試：記住的位址數有上限，鎖定中的位址留著
+        const flood = createLanAuth({ file: codeFile, fixed: '135790' });
+        const fakeReq = ip => ({ method: 'POST', headers: {}, socket: { remoteAddress: ip }, async *[Symbol.asyncIterator]() { yield Buffer.from('code=000000'); } });
+        const fakeRes = { writeHead() {}, end() {} };
+        for (let k = 0; k < 5; k++) await flood.handle(fakeReq('10.9.9.9'), fakeRes, '/lan-login', false);
+        const warn0 = console.warn; console.warn = () => {}; // 每次錯誤都會印一行，這裡不用看
+        try { for (let k = 0; k < 1500; k++) await flood.handle(fakeReq(`10.0.${k >> 8}.${k & 255}`), fakeRes, '/lan-login', false); } finally { console.warn = warn0; }
+        let st = 0;
+        await flood.handle(fakeReq('10.9.9.9'), { writeHead(s) { st = s; }, end() {} }, '/lan-login', false);
+        ok(flood.failCount() <= 1000 && st === 429, '區網：記住錯誤次數的位址最多 1000 個，鎖定中的不會被清掉', `${flood.failCount()} / ${st}`);
+      }
       await new Promise(rs => srv.close(rs));
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2587,6 +2805,23 @@ function rawReq(method, url, headers = {}, body) {
         await new Promise(rs => child.once('exit', rs).once('error', rs));
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows 偶爾還鎖著 */ }
       }
+    }
+    // 對話設定的 present（在場角色）：只收角色 id 的字串
+    {
+      const pc0 = (await j('POST', '/api/characters', { data: { name: '在場檢查' } })).data;
+      const pch = (await j('POST', `/api/characters/${pc0.id}/chats`, {})).data;
+      let rr = await j('PUT', `/api/characters/${pc0.id}/chats/${pch.id}`, { present: [1, { a: 2 }, 'x'.repeat(200), 'roa', 'roa', 'edi-2', '../x'] });
+      ok(rr.status === 200 && JSON.stringify(rr.data.present) === '["roa","edi-2"]', '對話設定：在場角色只收角色 id 的字串（其他格式、重複的略過）', JSON.stringify(rr.data.present));
+      rr = await j('PUT', `/api/characters/${pc0.id}/chats/${pch.id}`, { present: 'abc' });
+      ok(rr.status === 200 && rr.data.present === null, '對話設定：在場角色不是清單時當成沒有設定');
+      await j('DELETE', `/api/characters/${pc0.id}`);
+    }
+    // 區網的其他裝置不能做會永久刪掉或整份換掉資料的操作
+    {
+      const src = fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8');
+      const guarded = ["route('DELETE', '/api/trash/:kind/:name'", "route('DELETE', '/api/trash'", "route('DELETE', '/api/backups/:name'", "route('POST', '/api/backups/:name/restore'", "route('POST', '/api/import'"]
+        .filter(r => { const at = src.indexOf(r); return at >= 0 && /localOnly\(req,/.test(src.slice(at, src.indexOf('\nroute(', at + 1))); });
+      ok(guarded.length === 5, '區網：永久刪除、清空垃圾桶、刪除與還原備份、匯入全部資料只有這台電腦可以做', guarded.join(' | '));
     }
     // #3 縮短垃圾桶保留天數：先說會刪幾項、問一次
     ok(/縮短並刪除/.test(fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8')), '縮短垃圾桶保留天數前先確認會永久刪除哪些項目');
@@ -2799,9 +3034,14 @@ function rawReq(method, url, headers = {}, body) {
         const b = bk.createBackup();
         fs.writeFileSync(path.join(process.env.TAVERN_DATA_DIR, 'char', 'a-1', 'card.json'), '{"data":{"name":"B"}}');
         const c = bk.createBackup();
+        // 沒有變動：只看檔案的大小與修改時間，不讀內容
+        const origR = fs.readFileSync; let reads = 0;
+        fs.readFileSync = (p, ...x) => { if (/card\\.json|cover\\.png/.test(String(p))) reads++; return origR(p, ...x); };
+        const d = bk.createBackup();
+        fs.readFileSync = origR;
         bk.pruneBackups(Infinity);
         const blobs = fs.readdirSync(path.join(bk.BACKUP_DIR, 'blobs')).length;
-        console.log(JSON.stringify({ a: !!a, latest: idx._latest_auto && idx._latest_auto.name === a, b, unzipped, c: !!c, blobs }));`;
+        console.log(JSON.stringify({ a: !!a, latest: idx._latest_auto && idx._latest_auto.name === a, b, unzipped, c: !!c, d, reads, blobs }));`;
       let out = {};
       try {
         out = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: PROJ, encoding: 'utf8',
@@ -2809,6 +3049,7 @@ function rawReq(method, url, headers = {}, body) {
       } catch (e) { out = { error: String(e.stdout || e.message).slice(-300) }; }
       ok(out.a && out.latest && out.b === null && out.unzipped === 0 && out.c && out.blobs === 1,
         '自動備份：最新一份的雜湊記在索引裡（沒變時不解壓縮舊備份就略過）；清圖片時不會誤刪', JSON.stringify(out));
+      ok(out.d === null && out.reads === 0, '自動備份：檔案的大小與修改時間都沒變時，不讀檔案內容就略過', JSON.stringify(out));
       fs.rmSync(dir, { recursive: true, force: true });
     }
     // 世界書：大小寫不分的比對照常（同一段文字只轉一次小寫）
@@ -2927,6 +3168,35 @@ function rawReq(method, url, headers = {}, body) {
       r = await j('POST', `/api/characters/${ec.id}/chats/import?into=${fresh.id}`, Buffer.from(stText));
       const still = (await j('GET', `/api/characters/${ec.id}/chats/${fresh.id}`)).data;
       ok(r.status === 200 && r.data.replaced === false && r.data.id !== fresh.id && still.messages.length === 3, '對話設定匯入：已經有內容時開一段新的，這段不受影響', JSON.stringify(r.data));
+      ok(r.data.memory_plan === null, '匯入短對話：不用問怎麼整理記憶');
+      // 匯入很長的對話：回傳整理記憶的估算，讓你選全部整理／只整理近期／不整理
+      {
+        const s0 = (await j('GET', '/api/settings')).data.settings;
+        await j('PUT', '/api/settings', { openai: { model: 'mock-a' }, memory_enabled: true, memory_auto: true, context_tokens: 4000, max_tokens: 500 });
+        const longText = [JSON.stringify({ user_name: 'Me', character_name: '匯出角色' }),
+          ...Array.from({ length: 200 }, (_, i) => JSON.stringify(i % 2 ? { name: '匯出角色', is_user: false, mes: `第 ${i} 則回應，`.padEnd(150, '劇') } : { name: 'Me', is_user: true, mes: `第 ${i} 則發言` }))].join('\n');
+        r = await j('POST', `/api/characters/${ec.id}/chats/import`, Buffer.from(longText));
+        const plan = r.data.memory_plan;
+        ok(r.status === 200 && plan && plan.total === 200 && plan.all.from === 0 && plan.all.messages === plan.cut && plan.all.chunks >= 3 && plan.all.tokens > 0
+          && plan.recent && plan.recent.from > 0 && plan.recent.messages < plan.all.messages && plan.recent.chunks < plan.all.chunks,
+        '匯入長對話：回傳全部整理與只整理近期的估算（呼叫次數、tokens）', JSON.stringify(plan));
+        const noneId = r.data.id;
+        const reqs0 = fs.readFileSync(path.join(LOGDIR, 'requests.log'), 'utf8').length;
+        r = await j('POST', `/api/characters/${ec.id}/chats/${noneId}/import-memory`, { mode: 'none' });
+        let c = (await j('GET', `/api/characters/${ec.id}/chats/${noneId}`)).data;
+        ok(r.status === 200 && r.data.memory_updating === false && c.memory_upto === plan.cut && c.memory_cut === plan.cut && !c.memory
+          && fs.readFileSync(path.join(LOGDIR, 'requests.log'), 'utf8').length === reqs0,
+        '匯入長對話選「不整理」：不呼叫 API，舊訊息移出提示詞', JSON.stringify({ upto: c.memory_upto, cut: c.memory_cut }));
+        ok((await j('POST', `/api/characters/${ec.id}/chats/${noneId}/import-memory`, { mode: 'x' })).status === 400, '整理方式不對時回 400');
+        r = await j('POST', `/api/characters/${ec.id}/chats/import`, Buffer.from(longText));
+        const recentId = r.data.id;
+        r = await j('POST', `/api/characters/${ec.id}/chats/${recentId}/import-memory`, { mode: 'recent' });
+        for (let i = 0; i < 100 && (await j('GET', '/api/chats')).data.find(x => x.id === recentId)?.memory_updating; i++) await new Promise(res => setTimeout(res, 100));
+        c = (await j('GET', `/api/characters/${ec.id}/chats/${recentId}`)).data;
+        ok(r.status === 200 && r.data.memory_updating === true && c.memory && c.memory_upto >= plan.cut && c.memory_cut === plan.cut,
+          '匯入長對話選「只整理近期」：在背景整理最近一段，完成後移出提示詞', JSON.stringify({ upto: c.memory_upto, cut: c.memory_cut }));
+        await j('PUT', '/api/settings', { memory_enabled: s0.memory_enabled, memory_auto: s0.memory_auto, context_tokens: s0.context_tokens, max_tokens: s0.max_tokens, openai: { model: s0.openai.model } });
+      }
       await j('DELETE', `/api/characters/${ec.id}`);
     }
 
@@ -3108,7 +3378,8 @@ function rawReq(method, url, headers = {}, body) {
       // 刪掉最後一則（在記憶進度上）、之後又有新訊息：要選怎麼處理新訊息
       r = await j('POST', `${durl}/messages/3/delete`, { base_ver: dc.msg_ver, all: true });
       dc = r.data.chat;
-      ok(dc.messages.length === 3 && dc.deleted[0].msgs.length === 3 && dc.memory_upto === 3 && dc.memory_cut === 3, '刪除此則及之後：框裡是全部刪掉的訊息，記憶進度退回刪除的位置', `${dc.memory_upto}/${dc.memory_cut}`);
+      ok(dc.messages.length === 3 && !dc.deleted[0].msgs && dc.deleted[0].n === 3 && typeof dc.deleted[0].trash === 'string' && dc.deleted[0].head?.content === '第3則'
+        && dc.memory_upto === 3 && dc.memory_cut === 3, '刪除此則及之後：框只記則數與垃圾桶的位置（訊息不存在對話檔裡），記憶進度退回刪除的位置', `${dc.memory_upto}/${dc.memory_cut}`);
       const did = dc.deleted[0].id;
       await j('PUT', durl, { base_ver: dc.msg_ver, messages: [...dc.messages, { role: 'user', content: '新的訊息', time: Date.now() + 5000 }] });
       dv = (await j('GET', durl)).data;
@@ -3126,6 +3397,19 @@ function rawReq(method, url, headers = {}, body) {
       r = await j('POST', `${durl}/deleted/${dv.deleted[0].id}/restore`, { base_ver: dv.msg_ver, mode: 'drop' });
       ok(r.status === 200 && r.data.chat.messages.length === 6 && r.data.chat.messages[5].content === '第5則' && !r.data.branch, '還原（刪除之後的新訊息）：新訊息刪掉，放回刪除的訊息');
       dc = r.data.chat;
+      // 一次刪好幾則、垃圾桶裡的那份被清掉了：還原時回 410，對話不動
+      {
+        const fsz = () => fs.statSync(find(path.join(TD, 'char'))).size;
+        dc = (await j('POST', `${durl}/messages/2/delete`, { base_ver: dc.msg_ver, all: true })).data.chat;
+        const tr = (await j('GET', '/api/trash')).data.items.find(x => x.id === dc.deleted.at(-1).trash);
+        ok(tr && tr.messages === 6 && fsz() < 2000, '一次刪好幾則：刪除前的對話在垃圾桶，對話檔不存刪掉的訊息', JSON.stringify(tr));
+        await j('DELETE', `/api/trash/chats/${encodeURIComponent(tr.name)}`);
+        r = await j('POST', `${durl}/deleted/${dc.deleted.at(-1).id}/restore`, { base_ver: dc.msg_ver });
+        const still = (await j('GET', durl)).data;
+        ok(r.status === 410 && /垃圾桶/.test(r.data.error) && still.messages.length === 2 && still.deleted.length === dc.deleted.length,
+          '垃圾桶裡的那份清掉了：還原失敗、對話不動（框還在，可以關掉）', r.data.error);
+        dc = (await j('PUT', durl, { base_ver: still.msg_ver, messages: [...still.messages, ...six.slice(2)] })).data;
+      }
       // 每段對話只留最近 10 筆
       for (let k = 0; k < 12; k++) {
         if (dc.messages.length < 2) { await j('PUT', durl, { base_ver: dc.msg_ver, messages: [...dc.messages, ...six] }); dc = (await j('GET', durl)).data; }
@@ -3205,10 +3489,27 @@ function rawReq(method, url, headers = {}, body) {
       await j('DELETE', `/api/characters/${cc.id}`);
     }
 
+    // 封面：會動的圖片（GIF、WebP、APNG）在瀏覽器轉成 APNG，角色與大世界的封面都用
+    {
+      const core = fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8');
+      ok(/ImageDecoder/.test(core) && /pngChunk\('acTL'/.test(core) && /pngChunk\('fdAT'/.test(core)
+        && /pickImage\(900, \{ cover: true \}\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/editors.js'), 'utf8'))
+        && /pickImage\(1280, \{ cover: true \}\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/world.js'), 'utf8')),
+      '封面：會動的圖片轉成 APNG（角色、大世界的封面都用）');
+      // APNG 是合法的 PNG：寫進角色資料時動畫的 chunk 原樣保留
+      const pngLib = require(path.join(PROJ, 'lib/png.js'));
+      const base = pngLib.solidPng(4, 4, [9, 9, 9]);
+      const chunks = []; for (let o = 8; o < base.length;) { const len = base.readUInt32BE(o); chunks.push(base.subarray(o, o + 12 + len)); o += 12 + len; }
+      const mk = (type, data) => { const b = Buffer.alloc(12 + data.length); b.writeUInt32BE(data.length); b.write(type, 4, 'latin1'); data.copy(b, 8); b.writeUInt32BE(0, 8 + data.length); return b; };
+      const apng = Buffer.concat([base.subarray(0, 8), chunks[0], mk('acTL', Buffer.from([0, 0, 0, 1, 0, 0, 0, 0])), ...chunks.slice(1)]);
+      const card = pngLib.embedCard(apng, { spec: 'chara_card_v2', data: { name: 'A' } });
+      ok(card.includes(Buffer.from('acTL')) && pngLib.extractCard(card).data.name === 'A', '角色卡寫進 APNG 封面：動畫的 chunk 保留、角色資料讀得回來');
+    }
     // 開發用的預覽設定不能用 8000 與真正的 userdata/
     const launch = JSON.parse(fs.readFileSync(path.join(PROJ, '.claude/launch.json'), 'utf8'));
     const pv = fs.readFileSync(path.join(PROJ, 'tools/preview.js'), 'utf8');
-    ok(launch.configurations.every(cf => cf.port !== 8000) && /TAVERN_DATA_DIR/.test(pv) && /TAVERN_CONFIG/.test(pv) && /8123/.test(pv), '預覽設定：用 8123 與另外的資料夾');
+    ok(launch.configurations.every(cf => cf.port !== 8000) && /TAVERN_DATA_DIR/.test(pv) && /TAVERN_CONFIG/.test(pv) && /8123/.test(pv)
+      && /os'\)\.tmpdir\(\)/.test(pv) && !/'data', 'preview'/.test(pv), '預覽設定：用 8123 與暫存資料夾（不寫進專案的 data/）');
   }
 
   console.log(`\n${pass} passed, ${failN} failed`);

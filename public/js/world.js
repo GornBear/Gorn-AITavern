@@ -105,7 +105,7 @@ async function openBigWorldEditor(id, { back } = {}) {
   const coverBox = h('div', { class: 'img-slot' }, coverImg, h('span', {}, '封面'),
     h('div', { class: 'btns' },
       h('button', { type: 'button', class: 'small', onclick: async () => {
-        const url = await pickImage(1280); if (!url) return;
+        const url = await pickImage(1280, { cover: true }); if (!url) return;
         cover.url = url; cover.remove = false; coverImg.src = url;
       } }, '更換封面'),
       h('button', { type: 'button', class: 'small', title: '改回預設的風景圖', onclick: () => {
@@ -626,6 +626,14 @@ $('#fileImport').onchange = async e => {
       const r = await api('POST', '/api/characters/import', f, { 'X-Filename': encodeURIComponent(f.name) });
       // 角色卡 V3／.charx 帶來的表情圖：匯入幾張、略過哪些（和原因）
       const ex = r.expressions || { added: [], skipped: [] };
+      // .charx 的封面是 JPEG、WebP、GIF：在這裡轉成 PNG 再存（伺服器只收 PNG）；會動的轉成 APNG
+      if (r.cover_convert) {
+        try {
+          const [, mime, b64] = /^data:([^;]+);base64,(.*)$/s.exec(r.cover_convert);
+          const blob = new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], { type: mime });
+          await api('PUT', `/api/characters/${r.id}`, { cover: await fileToCover(blob, 1024) });
+        } catch { ex.skipped.unshift({ file: '封面', reason: '轉成 PNG 失敗，沒有匯入' }); }
+      }
       toast(`已匯入：${r.name}` + (ex.added.length ? `（含 ${ex.added.length} 張表情圖）` : ''));
       if (ex.skipped.length) toast(`${r.name}：有 ${ex.skipped.length} 張圖片沒有匯入\n` + ex.skipped.slice(0, 5).map(x => `・${x.file}：${x.reason}`).join('\n') + (ex.skipped.length > 5 ? '\n…' : ''), true, 8000);
     } catch (err) { toast(`${f.name}：${err.message}`, true); }

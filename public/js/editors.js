@@ -567,7 +567,7 @@ async function openCharEditor(ch, { back } = {}) {
   const imgBox = h('div', { class: 'img-edit' },
     h('div', { class: 'img-slot' }, coverPrev, h('span', {}, '封面（角色卡圖片）'),
       h('div', { class: 'btns' }, h('button', { type: 'button', class: 'small', onclick: async () => {
-        const url = await pickImage(900); if (!url) return;
+        const url = await pickImage(900, { cover: true }); if (!url) return;
         img.cover = url;
         coverPrev = swap(coverPrev, h('img', { class: 'cover-prev', src: url, alt: '' }));
         if (!img.avatar && (img.removeAvatar || !ch?.has_avatar)) avatarPrev = swap(avatarPrev, h('img', { class: 'avatar-prev', src: url, alt: '' }));

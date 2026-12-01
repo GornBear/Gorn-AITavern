@@ -398,6 +398,105 @@ function fileToPng(file, maxW = 800) {
     img.src = URL.createObjectURL(file);
   });
 }
+// ---------- 會動的圖片（GIF、WebP、APNG）轉成 APNG ----------
+// 封面同時是 PNG 角色卡（角色資料寫在 PNG 裡），只能存 PNG：會動的圖片用瀏覽器的 ImageDecoder 逐格解開
+// （GIF 的疊加、清除規則由瀏覽器處理好，每一格都是完整的畫面），每格用 canvas 存成 PNG，再把各格的影像資料組成一張 APNG。
+// 不支援 ImageDecoder 的瀏覽器（例如 Safari）、格數或大小超過上限：回傳 { url: null, reason }，呼叫端改存第一格
+const ANIM_MAX_FRAMES = 300;
+const ANIM_MAX_BYTES = 20 * 1024 * 1024; // 伺服器一次最多收 30 MB，base64 會大三分之一
+const PNG_CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const pngCrc = bytes => { let c = 0xffffffff; for (let i = 0; i < bytes.length; i++) c = PNG_CRC[(c ^ bytes[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+/** PNG 的一個 chunk（長度＋類型＋資料＋CRC） */
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length), dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  dv.setUint32(8 + data.length, pngCrc(out.subarray(4, 8 + data.length)));
+  return out;
+}
+/** 拆開 canvas 存出來的 PNG：IHDR 的內容與所有 IDAT 接起來的影像資料 */
+function pngParts(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 8, ihdr = null; const idat = [];
+  while (off + 8 <= bytes.length) {
+    const len = dv.getUint32(off), type = String.fromCharCode(...bytes.subarray(off + 4, off + 8));
+    const data = bytes.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') ihdr = data; else if (type === 'IDAT') idat.push(data); else if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  const all = new Uint8Array(idat.reduce((n, d) => n + d.length, 0));
+  let p = 0; for (const d of idat) { all.set(d, p); p += d.length; }
+  return { ihdr, idat: all };
+}
+const u32 = (...vals) => { const b = new Uint8Array(vals.length * 4), dv = new DataView(b.buffer); vals.forEach((v, i) => dv.setUint32(i * 4, v)); return b; };
+/**
+ * 圖片會動（GIF、WebP、APNG 有 2 格以上）：轉成 APNG 的 data URL，寬度超過 maxW 時等比例縮小。
+ * 回傳 { url }（不會動時 url 是 null、沒有 reason）或 { url: null, reason }（會動但轉不了，呼叫端改存第一格並提示）
+ */
+async function animatedToApng(file, maxW) {
+  const type = file.type;
+  if (!/^image\/(gif|webp|png|apng)$/.test(type)) return { url: null };
+  if (typeof ImageDecoder === 'undefined' || !await ImageDecoder.isTypeSupported(type).catch(() => false))
+    return /gif|webp/.test(type) ? { url: null, reason: '這個瀏覽器不支援轉換會動的圖片，只存了第一格' } : { url: null };
+  const dec = new ImageDecoder({ data: await file.arrayBuffer(), type });
+  try {
+    await dec.tracks.ready;
+    const track = dec.tracks.selectedTrack;
+    if (!track?.animated) return { url: null };
+    await dec.completed; // 格數要整個檔案讀完才確定
+    const n = track.frameCount;
+    if (n < 2) return { url: null };
+    if (n > ANIM_MAX_FRAMES) return { url: null, reason: `動畫有 ${n} 格，超過 ${ANIM_MAX_FRAMES} 格的上限，只存了第一格` };
+    const c = document.createElement('canvas'), ctx = c.getContext('2d');
+    const parts = [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])];
+    let seq = 0, size = 0, ihdr0 = null;
+    for (let i = 0; i < n; i++) {
+      const { image } = await dec.decode({ frameIndex: i });
+      if (!i) {
+        const scale = Math.min(1, maxW / image.displayWidth);
+        c.width = Math.max(1, Math.round(image.displayWidth * scale)); c.height = Math.max(1, Math.round(image.displayHeight * scale));
+      }
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.drawImage(image, 0, 0, c.width, c.height);
+      const ms = Math.round((image.duration || 0) / 1000); // 微秒；太短的照瀏覽器播放 GIF 的習慣當成 0.1 秒
+      image.close();
+      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+      const { ihdr, idat } = pngParts(new Uint8Array(await blob.arrayBuffer()));
+      if (!i) {
+        ihdr0 = ihdr;
+        parts.push(pngChunk('IHDR', ihdr));
+        parts.push(pngChunk('acTL', u32(n, track.repetitionCount === Infinity ? 0 : track.repetitionCount + 1)));
+      } else if (!ihdr || ihdr.join() !== ihdr0.join()) return { url: null, reason: '動畫轉換失敗，只存了第一格' }; // 每一格的格式要一樣
+      // fcTL：整張畫面（瀏覽器已經疊好了），覆蓋上一格（blend SOURCE）；停留時間以毫秒記
+      const fc = new Uint8Array(26), dv = new DataView(fc.buffer);
+      dv.setUint32(0, seq++); dv.setUint32(4, c.width); dv.setUint32(8, c.height); dv.setUint32(12, 0); dv.setUint32(16, 0);
+      dv.setUint16(20, ms > 10 ? ms : 100); dv.setUint16(22, 1000); fc[24] = 0; fc[25] = 0;
+      parts.push(pngChunk('fcTL', fc));
+      if (!i) parts.push(pngChunk('IDAT', idat));
+      else { const fd = new Uint8Array(4 + idat.length); new DataView(fd.buffer).setUint32(0, seq++); fd.set(idat, 4); parts.push(pngChunk('fdAT', fd)); }
+      size += idat.length + 64;
+      if (size > ANIM_MAX_BYTES) return { url: null, reason: `動畫轉成 PNG 後超過 ${ANIM_MAX_BYTES / 1048576} MB，只存了第一格` };
+    }
+    parts.push(pngChunk('IEND', new Uint8Array(0)));
+    const url = await new Promise((resolve, reject) => {
+      const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => reject(r.error);
+      r.readAsDataURL(new Blob(parts, { type: 'image/png' }));
+    });
+    return { url };
+  } finally { dec.close(); }
+}
+/**
+ * 封面用：會動的圖片轉成 APNG（保留動畫），其他的轉成 PNG（同 fileToPng）。
+ * 會動但轉不了時存第一格並提示原因
+ */
+async function fileToCover(file, maxW) {
+  let r = { url: null };
+  try { r = await animatedToApng(file, maxW); } catch (e) { r = { url: null, reason: '動畫轉換失敗，只存了第一格' }; console.warn('[封面]', e); }
+  if (r.url) return r.url;
+  if (r.reason) toast(r.reason, true, 6000);
+  return fileToPng(file, maxW);
+}
 /**
  * 頭像裁切：在正方形框內拖曳移動、用滑桿或滾輪縮放，回傳裁好的 PNG data URL（取消回傳 null）。
  * 疊在對話框之上，不會關掉正在編輯的角色。
@@ -468,9 +567,10 @@ const imgUrl = (c, kind) => isWorldKey(c.id) ? worldCoverUrl(c.id.slice(WORLD_PR
   : `/api/characters/${c.id}/${kind}?v=${c.img_ver || 0}`;
 /**
  * 選一張圖片，轉成 PNG data URL（取消時回傳 null）。頭像、封面、背景圖都用這個。
- * crop：給了就接著開啟裁切框（例如 { title: '調整頭像範圍' }），回傳裁好的圖
+ * crop：給了就接著開啟裁切框（例如 { title: '調整頭像範圍' }），回傳裁好的圖；
+ * cover：封面用，會動的圖片（GIF、WebP、APNG）轉成 APNG 保留動畫
  */
-function pickImage(maxW = 1280, { crop } = {}) {
+function pickImage(maxW = 1280, { crop, cover = false } = {}) {
   return new Promise(resolve => {
     const input = h('input', { type: 'file', accept: 'image/*', hidden: true });
     const finish = v => { input.remove(); resolve(v); };
@@ -479,7 +579,7 @@ function pickImage(maxW = 1280, { crop } = {}) {
       const fl = e.target.files[0];
       if (!fl) return finish(null);
       try {
-        const url = await fileToPng(fl, maxW);
+        const url = cover ? await fileToCover(fl, maxW) : await fileToPng(fl, maxW); // 封面：會動的圖片保留動畫（存成 APNG）
         finish(crop ? await cropImage(url, crop) : url);
       } catch (err) { fail(err); finish(null); }
     });
@@ -559,11 +659,39 @@ function importChatFile(ownerKey, { into = null } = {}) {
       const r = await api('POST', `/api/characters/${ownerKey}/chats/import${into ? `?into=${encodeURIComponent(into)}` : ''}`, await file.arrayBuffer(), true);
       closeModal();
       toast(r.replaced ? `已把「${file.name}」帶入這段對話：${r.count} 則訊息` : `已匯入「${file.name}」成一段新對話：${r.count} 則訊息`);
+      // 很長的對話：先問舊訊息要怎麼整理進記憶（會呼叫 API）
+      const mem = r.memory_plan ? await askImportMemory(r.memory_plan) : null;
+      const m = mem ? await api('POST', `/api/characters/${ownerKey}/chats/${r.id}/import-memory`, { mode: mem }).catch(e => { fail(e); return null; }) : null;
       const hash = `#/chat/${ownerKey}/${r.id}`;
       if (location.hash === hash) await route(); else go(hash); // 帶入目前這段：重新讀取
+      if (m?.memory_updating) setTimeout(() => watchMemory(ownerKey, r.id, '正在背景把匯入的舊對話整理進記憶…'), 800);
     } catch (e) { fail(e); }
   };
   input.click();
+}
+/**
+ * 匯入很長的對話後：舊訊息要怎麼整理進記憶。回傳 'all'、'recent' 或 'none'（按 Esc、點外面＝不整理，不花費用；之後還能補做）
+ */
+/** 整理記憶的估算量：1 萬以上寫成「15.3 萬」 */
+const fmtWan = n => (n >= 10000 ? `${+(n / 10000).toFixed(1)} 萬` : String(n));
+function askImportMemory(plan) {
+  const k = fmtWan;
+  const { all, recent } = plan;
+  const lines = [
+    '這段對話很長，舊訊息要整理進記憶嗎？',
+    `共 ${plan.total} 則訊息，超出上下文長度的前 ${all.messages} 則要先整理進記憶，AI 才會記得前面的劇情。整理要呼叫 API，會花費用和時間（在背景進行）。`,
+    '',
+    `・全部整理：整理這 ${all.messages} 則，約 ${all.chunks} 次呼叫、輸入約 ${k(all.tokens)} tokens。`,
+    recent ? `・只整理近期：只整理其中最近的 ${recent.messages} 則，約 ${recent.chunks} 次呼叫、輸入約 ${k(recent.tokens)} tokens。更早的劇情不會進記憶。` : null,
+    `・不整理：不呼叫 API。這 ${all.messages} 則不會送給 AI，AI 只看得到最近的對話。`,
+    '',
+    '之後都可以在「記憶」視窗按「全部重新整理」補做。',
+  ].filter(l => l !== null);
+  return askChoice(lines.join('\n'), [
+    { value: 'none', label: '不整理' },
+    ...(recent ? [{ value: 'recent', label: '只整理近期' }] : []),
+    { value: 'all', label: '全部整理', primary: true },
+  ], 'none');
 }
 /** 檢視頁用的小按鈕：匯入 SillyTavern 的對話（開一段新對話） */
 const importChatBtn = ownerKey => h('button', { type: 'button', class: 'small import-chat', title: '把 SillyTavern 的對話檔（.jsonl）匯入成一段新對話',
