@@ -2663,6 +2663,38 @@ function rawReq(method, url, headers = {}, body) {
       && /usesStatus\(state\.char\) \? hideStatusTags/.test(fs.readFileSync(path.join(PROJ, 'public/js/chat.js'), 'utf8')),
     '前端：串流時隱藏標籤的規則和伺服器相同，卡片沒有狀態欄時不隱藏');
 
+    // 對話的 Markdown：core.js 裡標記起來的那一段是純字串函式，單獨載入測試
+    {
+      const mdSrc = core.slice(core.indexOf('// ---- Markdown 開始'), core.indexOf('// ---- Markdown 結束'));
+      const md = require('vm').runInNewContext(mdSrc + ';({ mdBlocks, mdInline })');
+      const inl = s => md.mdInline(s);
+      ok(inl('**粗體**') === '<strong>粗體</strong>', 'Markdown：**粗體** 不留星號', inl('**粗體**'));
+      ok(inl('*動作*') === '<em>動作</em>', 'Markdown：*斜體* 不留星號', inl('*動作*'));
+      ok(inl('***兩者***') === '<strong><em>兩者</em></strong>', 'Markdown：***粗斜體***', inl('***兩者***'));
+      ok(inl('**有 *斜體* 在裡面**') === '<strong>有 <em>斜體</em> 在裡面</strong>', 'Markdown：粗體裡面可以有斜體', inl('**有 *斜體* 在裡面**'));
+      ok(inl('*她說「你好」*') === '<em>她說<q>「你好」</q></em>', 'Markdown：斜體裡的台詞照樣上色', inl('*她說「你好」*'));
+      ok(inl('2 * 3 * 4') === '2 * 3 * 4' && inl('\\*不是斜體\\*') === '*不是斜體*', 'Markdown：星號旁邊有空白、或用 \\* 時照原樣顯示', inl('2 * 3 * 4') + ' / ' + inl('\\*不是斜體\\*'));
+      ok(inl('[說明](https://example.com/a?b=1&amp;c=2)') === '<a href="https://example.com/a?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">說明</a>'
+        && inl('[x](javascript:alert(1))') === '[x](javascript:alert(1))', 'Markdown：連結只接受 http(s)', inl('[說明](https://example.com/a?b=1&amp;c=2)'));
+      const bl = s => md.mdBlocks(s);
+      ok(bl('# 標題\n## 第二層 ##\n#不是標題') === '<h1>標題</h1>\n<h2>第二層</h2>\n#不是標題', 'Markdown：標題（# 後面要有空白）', bl('# 標題\n## 第二層 ##\n#不是標題'));
+      ok(bl('前\n---\n* * *\n後') === '前\n<hr>\n<hr>\n後', 'Markdown：分隔線', bl('前\n---\n* * *\n後'));
+      ok(bl('> 第一行\n> **第二行**\n>_<') === '<blockquote>第一行\n**第二行**</blockquote>\n>_<', 'Markdown：引言（>_< 這類表情不算）', bl('> 第一行\n> **第二行**\n>_<'));
+      ok(bl('- 甲\n- 乙\n  - 乙一\n- 丙') === '<ul><li>甲</li><li>乙<ul><li>乙一</li></ul></li><li>丙</li></ul>', 'Markdown：清單與巢狀清單', bl('- 甲\n- 乙\n  - 乙一\n- 丙'));
+      ok(bl('3. 三\n4. 四\n*動作*') === '<ol start="3"><li>三</li><li>四</li></ol>\n*動作*', 'Markdown：編號清單從第幾號開始；*動作* 不是清單', bl('3. 三\n4. 四\n*動作*'));
+      ok(bl('| 名稱 | 數值 |\n|:--|--:|\n| 血量 | 80 |\n| 魔力 |') === '<table><thead><tr><th style="text-align: left">名稱</th><th style="text-align: right">數值</th></tr></thead><tbody>'
+        + '<tr><td style="text-align: left">血量</td><td style="text-align: right">80</td></tr><tr><td style="text-align: left">魔力</td><td style="text-align: right"></td></tr></tbody></table>', 'Markdown：表格（對齊、缺欄補空）', bl('| 名稱 | 數值 |\n|:--|--:|\n| 血量 | 80 |\n| 魔力 |'));
+      ok(bl('一般的一行 | 有直線\n下一行') === '一般的一行 | 有直線\n下一行', 'Markdown：有直線但沒有分隔列的不是表格');
+      ok(['(*^▽^*)', '（*≧ω≦*）', '*^_^*', '(*´∀`*)', '(*´ω`*)', '(*ﾟ∀ﾟ*)', '*・ー・*'].every(k => inl(k) === k) && inl('(*^▽^*) *揮手*') === '(*^▽^*) <em>揮手</em>',
+        'Markdown：顏文字（中間沒有中文、假名、英文或數字）的星號照原樣顯示，旁邊的動作照樣是斜體', ['(*´ω`*)', '(*ﾟ∀ﾟ*)', '(*^▽^*) *揮手*'].map(inl).join(' / '));
+      ok(inl('（*小聲*）') === '（<em>小聲</em>）' && inl('(*waves*)') === '(<em>waves</em>)' && inl('*3*') === '<em>3</em>' && inl('*あ*') === '<em>あ</em>' && inl('(\\*´艸`\\*)') === '(*´艸`*)',
+        'Markdown：括號裡的動作照樣是斜體，要顯示星號用 \\*', ['（*小聲*）', '(*waves*)', '(\\*´艸`\\*)'].map(inl).join(' / '));
+      const html = '<div\n  class="x"\n>\n# 標題\n</div>\n<pre>\n- 不是清單\n> 不是引言\n</pre>\n<!--\n---\n-->\n- 清單';
+      ok(bl(html) === '<div\n  class="x"\n>\n<h1>標題</h1>\n</div>\n<pre>\n- 不是清單\n> 不是引言\n</pre>\n<!--\n---\n-->\n<ul><li>清單</li></ul>',
+        'Markdown：寫成好幾行的 HTML 標籤、<pre>、註解裡面不套用（標籤之間照樣可以用）', bl(html));
+      ok(/s = mdBlocks\(s\)/.test(core) && /mdInline\(before\)/.test(core), 'Markdown：formatText 先處理區塊、文字節點再處理行內語法');
+    }
+
     // 導演：名字超過 20 字的角色不能被略過
     const { parsePlan, NARRATOR } = require(path.join(PROJ, 'lib/turns.js'));
     const longMembers = [{ id: 'sera', card: { name: 'Seraphina the Forest Guardian' } }, { id: 'b', card: { name: '艾迪娜' } }];

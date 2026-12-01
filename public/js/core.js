@@ -177,28 +177,137 @@ function tidyWhitespace(node) {
     if (isBlock(child.nextSibling) || (node.nodeType === 1 && isBlock(node) && child === node.lastChild)) child.data = child.data.replace(/\n[ \t]*$/, '');
   }
 }
-/** 對話上色（粗體、斜體動作、引號台詞）只套用在文字節點上 */
+// ---- Markdown 開始（純字串函式，測試會單獨載入這一段） ----
+// 區塊語法（標題、清單、引言、分隔線、表格）在解析 HTML 之前轉成標籤；
+// 行內語法（粗體、斜體、連結）在 decorateText 裡對文字節點處理，程式碼與既有連結不受影響
+const MD_HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const MD_H = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+const MD_QUOTE = /^ {0,3}>(?:[ \t]|$)/; // 「>」後面要有空白，避免 >_< 這類表情被當成引言
+const MD_LI = /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
+const MD_TSEP = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const MD_WORD = /(?!\p{Lm})[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Latin}\p{N}]/u; // 長音符號、ﾟ 這類修飾字母不算
+const mdIndent = s => s.replace(/\t/g, '    ').length;
+const mdCells = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+
+function mdListHtml(items) {
+  let html = '';
+  const stack = []; // 目前開著的清單：{ ind, tag }
+  const open = it => { const tag = it.ord ? 'ol' : 'ul'; stack.push({ ind: it.ind, tag }); return `<${tag}${it.ord && it.num !== 1 ? ` start="${it.num}"` : ''}>`; };
+  for (const it of items) {
+    while (stack.length > 1 && it.ind < stack.at(-1).ind) html += `</li></${stack.pop().tag}>`;
+    const top = stack.at(-1), tag = it.ord ? 'ol' : 'ul';
+    if (!top || it.ind > top.ind) html += open(it); // 縮排比較深：巢狀清單
+    else if (top.tag !== tag) { html += `</li></${stack.pop().tag}>`; html += open(it); } // 同一層換了清單種類
+    else html += '</li>';
+    html += `<li>${it.text}`;
+  }
+  while (stack.length) html += `</li></${stack.pop().tag}>`;
+  return html;
+}
+
+/** 每一行開頭是不是在 HTML 裡面（寫到一半的標籤、註解、<pre>）：這些行不套 Markdown，免得拆壞卡片自己的 HTML */
+function mdRawLines(lines) {
+  const st = { tag: false, comment: false, pre: 0 };
+  return lines.map(line => {
+    const raw = st.tag || st.comment || st.pre > 0;
+    for (let k = 0; k < line.length; k++) {
+      if (st.comment) { const e = line.indexOf('-->', k); if (e < 0) break; st.comment = false; k = e + 2; continue; }
+      if (st.tag) { const e = line.indexOf('>', k); if (e < 0) break; st.tag = false; k = e; continue; }
+      if (line.startsWith('<!--', k)) { st.comment = true; k += 3; continue; }
+      const m = line[k] === '<' && /^<(\/?)([a-z][\w-]*)/i.exec(line.slice(k, k + 40));
+      if (!m) continue;
+      if (/^pre$/i.test(m[2])) st.pre = Math.max(0, st.pre + (m[1] ? -1 : 1));
+      st.tag = true; k += m[0].length - 1;
+    }
+    return raw;
+  });
+}
+
+/** 把一段文字裡的 Markdown 區塊語法換成 HTML 標籤（其他行原樣保留） */
+function mdBlocks(text) {
+  const lines = String(text).split('\n'), out = [], raw = mdRawLines(lines);
+  const md = k => k < lines.length && !raw[k];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (raw[i]) { out.push(line); i++; continue; }
+    if (MD_HR.test(line)) { out.push('<hr>'); i++; continue; }
+    if ((m = line.match(MD_H))) { out.push(`<h${m[1].length}>${m[2]}</h${m[1].length}>`); i++; continue; }
+    if (MD_QUOTE.test(line)) {
+      const inner = [];
+      while (md(i) && MD_QUOTE.test(lines[i])) inner.push(lines[i++].replace(/^ {0,3}>[ \t]?/, ''));
+      out.push(`<blockquote>${mdBlocks(inner.join('\n'))}</blockquote>`);
+      continue;
+    }
+    if (line.includes('|') && md(i + 1) && lines[i + 1].includes('|') && MD_TSEP.test(lines[i + 1])) {
+      const head = mdCells(line);
+      const align = mdCells(lines[i + 1]).map(c => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''));
+      const cell = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align: ${align[k]}"` : ''}>${c}</${tag}>`;
+      let html = `<table><thead><tr>${head.map((c, k) => cell('th', c, k)).join('')}</tr></thead><tbody>`;
+      i += 2;
+      while (md(i) && lines[i].includes('|') && lines[i].trim()) {
+        const row = mdCells(lines[i++]);
+        html += `<tr>${head.map((_, k) => cell('td', row[k] ?? '', k)).join('')}</tr>`;
+      }
+      out.push(html + '</tbody></table>');
+      continue;
+    }
+    if (MD_LI.test(line)) {
+      const items = [];
+      while (md(i)) {
+        const l = lines[i];
+        if (!MD_HR.test(l) && (m = l.match(MD_LI))) { items.push({ ind: mdIndent(m[1]), ord: /\d/.test(m[2]), num: parseInt(m[2], 10), text: m[3] }); i++; continue; }
+        // 縮排的接續行：接在上一個項目後面
+        if (/^[ \t]{2,}\S/.test(l)) { items.at(-1).text += '\n' + l.trim(); i++; continue; }
+        break;
+      }
+      out.push(mdListHtml(items));
+      continue;
+    }
+    out.push(line); i++;
+  }
+  return out.join('\n');
+}
+
+/** 行內語法：s 是已經轉義過 & < > 的文字 */
+function mdInline(s) {
+  s = s.replace(/\\\*/g, '\u0001'); // \* 顯示成星號本身
+  // 星號內側不能是空白，所以「* 項目」「2 * 3」不會被當成斜體
+  s = s.replace(/\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*(?!\s)(.+?)(?<!\s)\*\*/g, '<strong>$1</strong>');
+  // 顏文字不算斜體：星號中間沒有中文、假名、韓文、英文字母或數字的（*^_^*、(*≧ω≦*)、(*ﾟ∀ﾟ*)）照原樣顯示；
+  // ω、∀、ﾟ 這類顏文字常用的希臘字母與符號不算文字。真的要顯示星號時寫 \*
+  s = s.replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, (all, c) => (MD_WORD.test(c) ? `<em>${c}</em>` : all));
+  // 台詞：半形 "…"、彎引號 “…”、全形 ＂…＂、「…」、『…』
+  s = s.replace(/("[^"\n]+"|“[^”\n]+”|＂[^＂\n]+＂|「[^」\n]+」|『[^』\n]+』)/g, '<q>$1</q>');
+  // 連結放最後：href 裡的引號不會被上面的台詞規則包住
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s()<>"]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s.replace(/\u0001/g, '*');
+}
+// ---- Markdown 結束 ----
+
+/** 對話上色（Markdown 行內語法、引號台詞）只套用在文字節點上 */
 function decorateText(node) {
   for (const child of [...node.childNodes]) {
     if (child.nodeType === 1) { if (!/^(code|pre|a|summary)$/i.test(child.tagName)) decorateText(child); continue; }
     if (child.nodeType !== 3 || !child.data.trim()) continue;
     // 只轉義 & < >：這段只會成為標籤之間的文字（不會放進屬性），引號保持原樣，下面才比對得到 "…"
-    let s = String(child.data).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const before = s;
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>*$2*</em>');
-    // 台詞：半形 "…"、彎引號 “…”、全形 ＂…＂、「…」、『…』
-    s = s.replace(/("[^"\n]+"|“[^”\n]+”|＂[^＂\n]+＂|「[^」\n]+」|『[^』\n]+』)/g, '<q>$1</q>');
+    const before = String(child.data).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const s = mdInline(before);
     if (s === before) continue;
     const t = document.createElement('template'); t.innerHTML = s;
     child.replaceWith(t.content);
   }
 }
 function formatText(text) {
-  // 程式碼區塊先轉義，內容不當作 HTML
-  let s = String(text || '')
-    .replace(/```[\w-]*\n?([\s\S]*?)```/g, (_, c) => `<pre><code>${esc(c.replace(/\n$/, ''))}</code></pre>`)
-    .replace(/`([^`\n]+)`/g, (_, c) => `<code>${esc(c)}</code>`);
+  // 程式碼先換成佔位符號（內容轉義，不當作 HTML，也不套 Markdown），處理完區塊語法再放回去
+  const codes = [];
+  const keep = html => `\u0000${codes.push(html) - 1}\u0000`;
+  let s = String(text || '').replace(/\u0000/g, '')
+    .replace(/```[\w-]*\n?([\s\S]*?)```/g, (_, c) => keep(`<pre><code>${esc(c.replace(/\n$/, ''))}</code></pre>`))
+    .replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`));
+  s = mdBlocks(s).replace(/\u0000(\d+)\u0000/g, (_, n) => codes[n]);
   const t = document.createElement('template'); // template 內的內容不會執行或載入
   t.innerHTML = s;
   sanitizeNode(t.content);
