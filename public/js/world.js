@@ -365,7 +365,7 @@ async function openBigWorldEditor(id, { back } = {}) {
       return;
     }
     if (!info.members.length) return toast('沒有需要整理的角色規則：角色卡沒有系統提示，或都設成「不套用」', true, 5000);
-    if (!await askConfirm(`整理角色卡規則\n會把 ${info.members.map(m => m.name).join('、')} 的系統提示交給 AI，把共用的扮演規則挑出來移到「規則與文風」，每位角色只保留和自己有關的內容。\n\n使用的模型：${info.model}\n預計送出：約 ${info.input_tokens.toLocaleString()} tokens（回覆通常再加 1,000～3,000 tokens）\n\n整理完會先顯示預覽，可以修改，確認後才套用。`, { okText: '開始整理' })) return;
+    if (!await askConfirm(`整理角色卡規則\n會把 ${info.members.map(m => m.name).join('、')} 的系統提示交給 AI，把共用的扮演規則挑出來移到「規則與文風」，每位角色只保留和自己有關的內容。\n\n使用的模型：${info.model}${info.aux ? `（輔助模型「${info.aux}」）` : ''}\n預計送出：約 ${info.input_tokens.toLocaleString()} tokens（回覆通常再加 1,000～3,000 tokens）\n\n整理完會先顯示預覽，可以修改，確認後才套用。`, { okText: '開始整理' })) return;
 
     const ac = new AbortController();
     const wait = h('p', { class: 'muted' }, 'AI 整理中…（角色多、模型慢的時候可能要一兩分鐘）');

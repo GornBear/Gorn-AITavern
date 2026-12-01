@@ -775,7 +775,8 @@ async function handleGenerate(req, res) {
           let out = '';
           const t0 = performance.now();
           try {
-            await callAI({ settings: directorSettings(settings), messages, onText: t => { out += t; } });
+            // 交給輔助模型時先用它規劃；出錯時（有開的話）改用主模型再規劃一次（重來前清掉寫到一半的規劃）
+            await withAux('director', settings, s => { out = ''; return callAI({ settings: directorSettings(s), messages, onText: t => { out += t; } }); }, job.ac.signal);
           } finally { job.phase = null; directorMs += Math.round(performance.now() - t0); }
           const raw = stripThinkText(out);
           job.plan = raw;
@@ -894,7 +895,7 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
 
     const system = substitute(settings.memory_prompt || store.DEFAULT_SETTINGS.memory_prompt, ctx);
     // 每段送出的對話量：上下文長度扣掉回應、記憶與指令
-    const chunkBudget = Math.max(1500, (settings.context_tokens || 8000) - (settings.max_tokens || 1024) - estimateTokens(memory) - estimateTokens(system) - 800);
+    const chunkBudget = memoryChunkBudget(settings, estimateTokens(memory), estimateTokens(system));
     while (upto < stop) {
       const lines = [];
       let used = 0, end = upto;
@@ -914,24 +915,31 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
       const user = `[目前的記憶]\n${memory.trim() || '（尚無）'}\n\n[新的對話內容]\n${lines.join('\n\n')}${npcNote}\n\n請輸出整合後的完整記憶。`
         + (useArchive ? '\n\n' + memlib.archiveNote(names) : '') // 記憶庫的格式說明（程式附加，改過記錄員提示詞照樣能用）
         + (languageNote(settings) ? '\n\n' + languageNote(settings) : ''); // 對話語言的提醒放在最後
-      let out = '';
       const aborted = () => Object.assign(new Error('已中止整理記憶（對話被清空、刪除訊息、刪除或還原）'), { status: 409 });
-      const r = await streamChat({ signal: ac.signal, settings: { ...settings, temperature: 0.3 }, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], onText: t => { out += t; } })
-        .catch(e => { throw ac.signal.aborted ? aborted() : e; });
-      if (ac.signal.aborted) throw aborted();
-      out = stripThinkText(out);
-      const truncated = ['length', 'max_tokens'].includes(r.stop_reason);
-      let entries = [], complete = !truncated;
-      if (useArchive) {
-        const parsed = memlib.parseRecorderOutput(out, { names, common: owner.settingText(), truncated });
-        out = parsed.memory; entries = memlib.autoEntries(parsed.entries, upto, end); complete = parsed.complete;
-      }
-      if (!out) throw new Error('AI 沒有回傳記憶內容，請稍後再試，或檢查「最大回應 tokens」是否太小');
-      // 回覆被截斷、記憶沒寫完：不能拿半截的記憶取代原本的（進度也不前進），這次的結果放棄
-      if (!complete) {
-        const where = Number.isFinite(chat.max_tokens) ? '「對話設定」把「回覆長度」' : '「設定」把「最大回應 tokens」';
-        throw new Error(`整理記憶的回覆達到長度上限（${settings.max_tokens} tokens）被截斷，記憶沒有寫完。為了不讓殘缺的內容蓋掉原本的記憶，這次的結果沒有存。請到${where}調高後再整理一次`);
-      }
+      // 交給輔助模型時先用它整理；出錯、被截斷或沒照格式寫完時（有開的話）改用主模型再整理一次
+      let usage = null;
+      const { out, entries } = await withAux('memory', settings, async (s, aux) => {
+        let out = '';
+        const r = await streamChat({ signal: ac.signal, settings: { ...s, temperature: 0.3 }, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], onText: t => { out += t; } })
+          .catch(e => { throw ac.signal.aborted ? aborted() : e; });
+        if (ac.signal.aborted) throw aborted();
+        if (r.usage) usage = sumUsage(usage, r.usage); // 輔助模型失敗、改用主模型時，兩次的用量都算
+        out = stripThinkText(out);
+        const truncated = ['length', 'max_tokens'].includes(r.stop_reason);
+        let entries = [], complete = !truncated;
+        if (useArchive) {
+          const parsed = memlib.parseRecorderOutput(out, { names, common: owner.settingText(), truncated });
+          out = parsed.memory; entries = memlib.autoEntries(parsed.entries, upto, end); complete = parsed.complete;
+        }
+        if (!out) throw new Error('AI 沒有回傳記憶內容，請稍後再試，或檢查「最大回應 tokens」是否太小');
+        // 回覆被截斷、記憶沒寫完：不能拿半截的記憶取代原本的（進度也不前進），這次的結果放棄
+        if (!complete) {
+          const where = aux ? `「設定 → API 設定」把模型設定檔「${aux.name}」的「最大回應 tokens」`
+            : Number.isFinite(chat.max_tokens) ? '「對話設定」把「回覆長度」' : '「設定」把「最大回應 tokens」';
+          throw new Error(`整理記憶的回覆達到長度上限（${s.max_tokens} tokens）被截斷，記憶沒有寫完。為了不讓殘缺的內容蓋掉原本的記憶，這次的結果沒有存。請到${where}調高後再整理一次`);
+        }
+        return { out, entries };
+      }, ac.signal);
       // 只更新記憶欄位與用量，不動到訊息（生成或編輯可能同時進行）
       chat = store.getChat(charId, chatId);
       // 整理期間這一段的訊息被清空、刪除或改動（任何一則對不上，包括中間的）：這次的結果對不上，放棄不存
@@ -951,7 +959,7 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
       const add = entries.slice(0, Math.max(0, memlib.ARCHIVE_MAX - baseArc.length));
       if (rebuilt) rebuilt = [...rebuilt, ...add];
       if (rebuilt || add.length) chat.memory_archive = memlib.sortArchive(rebuilt || [...baseArc, ...add]);
-      if (r.usage) chat.usage = sumUsage(chat.usage, r.usage);
+      if (usage) chat.usage = sumUsage(chat.usage, usage);
       chat = store.saveChat(charId, chat);
     }
     return chat;
@@ -980,6 +988,32 @@ function autoResummarize(charId, chatId, chat) {
   }
   summarizeChat(charId, chatId, { full: true, until }).catch(e => console.warn('[memory]', e.message || e));
   return true;
+}
+/**
+ * 輔助模型（設定 → API 設定 → 輔助模型）：這項工作（task＝'director'／'memory'／'organize'）交給輔助模型時，先用它呼叫；
+ * 出錯（被中止的除外）時，有開「改用主模型再試一次」就換主模型再呼叫一次，沒開就把錯誤加上輔助模型的名字丟出去。
+ * call(settings, aux)：aux 是 { id, name }（主模型時是 null），回傳結果或丟出錯誤
+ */
+async function withAux(task, main, call, signal) {
+  const aux = store.auxSettings(main, task);
+  if (!aux) return call(main, null);
+  try { return await call(aux, aux._aux); } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError' || e?.status === 409) throw e; // 中止、對話被改動：換模型也沒用
+    const msg = `輔助模型「${aux._aux.name}」${String(e?.message || e)}`;
+    if (!store.getSettings().aux_fallback) { if (e instanceof Error) e.message = msg; throw e; }
+    console.warn('[aux]', msg, '→ 改用主模型再試一次');
+    return call(main, null);
+  }
+}
+/**
+ * 整理記憶每段送出的對話量（tokens）：上下文長度扣掉回應、記憶與指令。
+ * 交給輔助模型時照它的上下文長度；失敗會改用主模型再試時取兩者較小的（換主模型時同一段也放得下）
+ */
+function memoryChunkBudget(settings, memTokens, sysTokens) {
+  const one = s => Math.max(1500, (s.context_tokens || 8000) - (s.max_tokens || 1024) - memTokens - sysTokens - 800);
+  const aux = store.auxSettings(settings, 'memory');
+  if (!aux) return one(settings);
+  return store.getSettings().aux_fallback ? Math.min(one(aux), one(settings)) : one(aux);
 }
 /**
  * 導演呼叫 AI 用的設定：固定溫度；回應上限壓低（只寫規劃）。
@@ -1127,7 +1161,7 @@ function summarizePlan(owner, chat, start, to, memory = '') {
   const s = owner.settings;
   const system = estimateTokens(substitute(s.memory_prompt || store.DEFAULT_SETTINGS.memory_prompt, owner.ctx));
   const mem = estimateTokens(memory);
-  const chunkBudget = Math.max(1500, (s.context_tokens || 8000) - (s.max_tokens || 1024) - mem - system - 800);
+  const chunkBudget = memoryChunkBudget(s, mem, system);
   const toks = chat.messages.map((m, i) => (i >= start && i < to ? estimateTokens(stripThinkText(m.content)) + 4 : 0));
   // 每次呼叫另外加上指令與逐漸變長的記憶（記憶粗估 1500，已有的記憶比較長時用它的長度）
   const est = from => {
@@ -1193,8 +1227,9 @@ function checkRanges(obj) {
  * 例如 openai: "xyz" 合併後會變成 { "0": "x", "1": "y", "2": "z", … }，之後也拿不掉
  */
 const OBJ_SETTINGS = ['openai', 'gemini', 'anthropic', 'appearance'];
-const BOOL_SETTINGS = ['memory_enabled', 'memory_auto', 'archive_enabled', 'use_card_system_prompt', 'first_run_done', 'update_check', 'external_images'];
-const TEXT_SETTINGS = ['main_prompt', 'world_prompt', 'memory_prompt', 'user_persona', 'user_name'];
+const BOOL_SETTINGS = ['memory_enabled', 'memory_auto', 'archive_enabled', 'use_card_system_prompt', 'first_run_done', 'update_check', 'external_images',
+  'aux_director', 'aux_memory', 'aux_organize', 'aux_fallback'];
+const TEXT_SETTINGS = ['main_prompt', 'world_prompt', 'memory_prompt', 'user_persona', 'user_name', 'update_notified'];
 function checkShapes(obj) {
   const bad = msg => Object.assign(new Error(msg), { status: 400 });
   for (const k of OBJ_SETTINGS) {
@@ -1207,6 +1242,9 @@ function checkShapes(obj) {
   if ('world_ids' in obj && !(Array.isArray(obj.world_ids) && obj.world_ids.every(x => typeof x === 'string' && /^[\w-]{1,80}$/.test(x))))
     throw bad('全域世界書（world_ids）要是世界書 ID 的清單');
   for (const k of BOOL_SETTINGS) if (k in obj && typeof obj[k] !== 'boolean') throw bad(`${k} 要是 true 或 false`);
+  // 輔助模型：空白（跟主模型相同）或一個存在的模型設定檔
+  if ('aux_profile' in obj && obj.aux_profile !== '' && !(typeof obj.aux_profile === 'string' && (store.getSettings().profiles || []).some(p => p.id === obj.aux_profile)))
+    throw bad('找不到輔助模型選的模型設定檔，請重新選擇');
   for (const k of TEXT_SETTINGS) if (k in obj && typeof obj[k] !== 'string') throw bad(`「${k}」要是文字`);
 }
 /**
@@ -2309,7 +2347,9 @@ const organize = require('./lib/organize');
 function apiProblem(s) {
   const model = ((s[s.provider] || {}).model || '').trim();
   const local = s.provider === 'openai' && isSelfHosted(s.openai?.base_url);
-  if (!local && !store.keyStatus()[s.provider]?.set) return '尚未設定 API 金鑰';
+  // 輔助模型帶著自己設定檔的金鑰（_key）
+  const hasKey = typeof s._key === 'string' ? !!s._key : store.keyStatus()[s.provider]?.set;
+  if (!local && !hasKey) return '尚未設定 API 金鑰';
   if (!model) return '尚未選擇模型';
   return '';
 }
@@ -2325,8 +2365,14 @@ route('POST', '/api/bigworlds/organize-rules', async (req, res) => {
     if (rules.trim()) members.push({ ref: `M${members.length + 1}`, id: ch.id, name: ch.data.name, rules });
   }
   const messages = organize.buildMessages(body.world_prompt, members, { main: settings.main_prompt, world: settings.world_prompt });
+  // 交給輔助模型時先用它；輔助模型還沒設定好（沒有金鑰、沒選模型）而且有開「改用主模型再試」時，直接用主模型
+  const aux = store.auxSettings(settings, 'organize');
+  const auxProblem = aux ? apiProblem(aux) : '';
+  const first = aux && !auxProblem ? aux : settings;
+  const modelOf = s => (s[s.provider] || {}).model || '';
   const info = {
-    problem: apiProblem(settings), provider: settings.provider, model: (settings[settings.provider] || {}).model || '',
+    problem: aux && auxProblem && !settings.aux_fallback ? `輔助模型「${aux._aux.name}」${auxProblem}` : apiProblem(first),
+    provider: first.provider, model: modelOf(first), aux: first === aux ? aux._aux.name : '',
     members: members.map(m => ({ id: m.id, name: m.name })), input_tokens: organize.estimate(messages),
   };
   if (body.estimate_only) return send(res, 200, info);
@@ -2338,9 +2384,20 @@ route('POST', '/api/bigworlds/organize-rules', async (req, res) => {
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   // 回應上限至少 8192：思考型模型的思考也算在裡面，太小會只想完、沒寫出結果
   let r;
-  try {
-    r = await streamChat({ signal: ac.signal, settings: { ...settings, temperature: 0.2, max_tokens: Math.max(settings.max_tokens || 0, 8192) },
+  const call = s => {
+    out = ''; reasoning = '';
+    return streamChat({ signal: ac.signal, settings: { ...s, temperature: 0.2, max_tokens: Math.max(s.max_tokens || 0, 8192) },
       messages, onText: t => { out += t; }, onReasoning: t => { reasoning += t; } });
+  };
+  try {
+    try { r = await call(first); } catch (err) {
+      // 輔助模型出錯：有開「改用主模型再試」（而且主模型設定好了）就換主模型；沒開就在錯誤加上輔助模型的名字
+      if (first !== aux || ac.signal.aborted) throw err;
+      if (!settings.aux_fallback || apiProblem(settings)) { err.message = `輔助模型「${aux._aux.name}」${err.message || ''}`; throw err; }
+      console.warn('[aux]', `輔助模型「${aux._aux.name}」${err.message || err}`, '→ 改用主模型再試一次');
+      info.model = modelOf(settings); info.provider = settings.provider; info.aux = '';
+      r = await call(settings);
+    }
   } catch (err) {
     if (ac.signal.aborted) return; // 使用者取消（關掉預覽）：正常結束，畫面那邊已經不在等回應
     throw err;

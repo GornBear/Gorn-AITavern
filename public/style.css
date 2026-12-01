@@ -588,6 +588,8 @@ q { quotes: none; }
 .form .row > * { min-width: 0; }
 .form .check { display: flex; align-items: center; gap: 8px; }
 .form .check input { width: auto; }
+.form .aux-checks { display: grid; gap: 8px; } /* 設定 → API 設定 → 輔助模型的勾選框 */
+.form .aux-checks.dim { opacity: .55; } /* 沒選輔助模型（或選的是使用中的設定檔）：勾選框暫時沒有作用 */
 .form fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; } /* 內容再長也不撐寬（fieldset 預設最小寬度＝內容寬度） */
 /* 對話設定：生成參數排成兩欄；「這段對話的你」選單旁顯示頭像 */
 .chat-settings .cs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -990,6 +992,9 @@ html[data-motion="off"] details::details-content { transition: none; }
 .update-status p { margin: 0 0 6px; }
 .update-status .update-new { color: var(--accent); font-weight: 600; }
 .update-notes { margin: 8px 0; }
+/* 第一次檢測到新版本時的提醒視窗：更新內容比較長，比一般的確認框寬一點；內容靠左撐滿（.crop-box 預設置中） */
+.update-popup { width: min(520px, 100%); justify-items: stretch; }
+.update-popup .update-notes { margin: 0; }
 .update-notes summary { cursor: pointer; }
 .update-notes-body { white-space: pre-wrap; max-height: 240px; overflow: auto; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
 .about-links { margin: 0; padding-left: 20px; line-height: 1.9; }

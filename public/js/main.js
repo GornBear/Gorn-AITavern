@@ -11,18 +11,22 @@
     await route();
     // 第一次啟動：在首頁顯示引導（按「知道了」以後就不再出現）；不是第一次才用小提示提醒沒填金鑰
     // 設定檔損毀時讀到的是預設值（first_run_done 也是 false）：不要誤顯示第一次啟動的引導
+    const guide = !r.corrupt?.length && !r.settings.first_run_done && !$('#homeView').hidden;
     if (r.corrupt?.length) { /* 上方已有損毀提示 */ }
-    else if (!r.settings.first_run_done && !$('#homeView').hidden) openFirstRunGuide();
+    else if (guide) openFirstRunGuide();
     else if (r.settings.provider !== 'openai' && !r.keys[r.settings.provider]?.set) toast('尚未設定 API 金鑰，請到「設定」填寫', true);
     // 讀不懂的對話檔：清單裡看不到它，只在伺服器記錄裡有一行警告；這裡提示一次，免得以為對話不見了
     api('GET', '/api/broken-chats').then(b => {
       if (b.files?.length) toast(`有 ${b.files.length} 段對話的檔案損毀、讀不懂，對話清單裡看不到：${b.files.slice(0, 3).join('、')}${b.files.length > 3 ? '…' : ''}。可以到「設定 → 資料」從備份還原`, true, 15000);
     }).catch(() => {});
-    // 檢查更新（「設定 → 關於」可以關閉）：有新版本時只顯示小紅點與一則提示，不跳出視窗
+    // 檢查更新（「設定 → 關於」可以關閉）：第一次檢測到這個新版本時跳出提醒視窗（關掉後記下來），
+    // 之後只顯示小紅點與一則提示。第一次啟動的引導還開著、設定檔損毀（記不住關過了）時，這次也只顯示小提示
     if (r.settings.update_check !== false) {
       api('GET', '/api/update-check').then(u => {
         state.update = u; markUpdateDot();
-        if (u.newer) toast(`有新版本 v${u.latest}，可以到「設定 → 關於」查看`, false, 6000);
+        if (!u.newer) return;
+        if (!guide && !r.corrupt?.length && r.settings.update_notified !== u.latest) openUpdatePopup(u);
+        else toast(`有新版本 v${u.latest}，可以到「設定 → 關於」查看`, false, 6000);
       }).catch(() => {});
     }
   } catch (e) { fail(e); }

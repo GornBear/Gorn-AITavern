@@ -378,6 +378,37 @@ async function openSettings() {
     h('p', { class: 'muted small-note' }, '備份存在 userdata/backups，和上一份完全相同時不會重複建立；超過保留份數時，重新啟動會刪掉最舊的。備份與匯出都不包含 API 金鑰（config.json），換電腦後請重新填寫。'),
     h('p', { class: 'muted small-note' }, '搬到另一台電腦也可以不用匯出、匯入：關掉兩邊的酒館，把 AI 酒館資料夾裡的 userdata 資料夾整個複製過去（取代新電腦原本的 userdata），再開啟酒館即可。資料很多（例如好幾百 MB）時建議用這個方法，API 金鑰也會一起帶過去。'));
 
+  // 輔助模型：導演、整理記憶（含壓縮）、整理角色卡規則改用另一個模型設定檔（比較小、比較快的）。
+  // 全域設定：不存進模型設定檔（綠色「儲存」不會存它，要按最下方的「儲存設定」），切換主模型的設定檔也不會改到
+  f.aux_profile = h('select', {}, h('option', { value: '' }, '不使用（跟主模型相同）'),
+    prof.profiles.map(p => h('option', { value: p.id }, `${p.name}${p.model && p.model !== p.name ? `（${p.model}）` : ''}${p.id === prof.active ? '（目前使用中）' : ''}`)));
+  f.aux_profile.value = prof.profiles.some(p => p.id === s.aux_profile) ? s.aux_profile : '';
+  const auxNote = h('p', { class: 'muted small-note aux-note' });
+  const auxChecks = h('div', { class: 'aux-checks' },
+    h('label', { class: 'check' }, f.aux_director = h('input', { type: 'checkbox', checked: s.aux_director !== false }), '大世界的導演規劃'),
+    h('label', { class: 'check' }, f.aux_memory = h('input', { type: 'checkbox', checked: s.aux_memory !== false }), '整理記憶、長對話壓縮（含記憶庫條目）'),
+    h('label', { class: 'check' }, f.aux_organize = h('input', { type: 'checkbox', checked: !!s.aux_organize }), '整理角色卡規則（世界設定 → 提示詞）'),
+    h('label', { class: 'check' }, f.aux_fallback = h('input', { type: 'checkbox', checked: s.aux_fallback !== false }), '輔助模型出錯、回覆被截斷或沒照格式寫時，改用主模型再試一次'));
+  /** 依選的設定檔顯示提醒，沒選時把勾選框淡化 */
+  const showAux = () => {
+    const p = prof.profiles.find(x => x.id === f.aux_profile.value);
+    auxChecks.classList.toggle('dim', !p || p.id === prof.active);
+    auxNote.textContent = !p ? '沒有選擇時，所有工作都用上面的主模型。'
+      : p.id === prof.active ? `「${p.name}」就是目前使用中的設定檔，等於跟主模型相同。要分開的話，請選另一個設定檔（可以先用上方的「另存新設定檔」建立）。`
+      : !p.has_key ? `「${p.name}」沒有存金鑰：雲端的 API 需要金鑰才能用（本機的 LM Studio、Ollama 不需要）。請先切換到這個設定檔填好金鑰，再切換回來。`
+      : `勾選的工作會改用「${p.name}」${p.model ? `（${p.model}）` : ''}，用它自己的金鑰、上下文長度與最大回應 tokens。`;
+  };
+  f.aux_profile.onchange = showAux;
+  showAux();
+  const auxBox = h('fieldset', {}, h('legend', {}, '輔助模型（導演、整理記憶）'),
+    h('label', {}, h('span', {}, '使用的模型設定檔'), f.aux_profile),
+    auxNote,
+    h('div', { class: 'field-title' }, '交給輔助模型的工作：'),
+    auxChecks,
+    h('p', { class: 'muted small-note' }, '這些工作不直接寫劇情，交給比較小、比較快的模型可以省錢，也少等一點：導演規劃在每一輪大世界發言之前，長對話壓縮在送出訊息之前，都會擋住生成。'
+      + '角色的回覆一律用主模型。輔助模型要先存成一個模型設定檔（上方的「另存新設定檔」），再回到原本的設定檔、在這裡選它。'
+      + '這一區不屬於任何模型設定檔：切換設定檔不會改到它，要按最下方的「儲存設定」才會保存。'));
+
   const systemPane = h('div', { class: 'form' },
     profBox,
     keyWarning(), // API 金鑰保護警告：放在模型設定檔下面、填供應商與金鑰之前
@@ -404,7 +435,8 @@ async function openSettings() {
       h('div', { class: 'row' },
         h('label', {}, h('span', {}, '大世界：導演讀取的聊天紀錄'), f.director_history = optSel(s.director_history ?? 20,
           [[0, '全部（和角色相同）'], [10, '最近 10 則'], [20, '最近 20 則'], [30, '最近 30 則'], [50, '最近 50 則']]))),
-      h('p', { class: 'muted small-note' }, '導演只負責規劃方向，讀最近幾則通常就夠；用本機模型（LM Studio 等）時選「全部」，導演和角色開頭相同，可以重用快取、反而更快。聊天紀錄太長時的處理方式，請見「提示詞設定 → 記憶與上下文壓縮」。')),
+      h('p', { class: 'muted small-note' }, '導演只負責規劃方向，讀最近幾則通常就夠；用本機模型（LM Studio 等）時選「全部」，導演和角色開頭相同，可以重用快取、反而更快（導演交給下面的輔助模型時，兩邊不是同一個模型，就沒有這個好處）。聊天紀錄太長時的處理方式，請見「提示詞設定 → 記憶與上下文壓縮」。')),
+    auxBox,
     resetRow(async () => {
       if (!await askConfirm('把「API 設定」這一頁填回程式的預設值？\n\n會填回預設的：供應商、API 位址、模型、思考程度、生成參數（最大回應、上下文長度、Temperature、Top P、重複懲罰、自動重試）與導演讀取的則數。API 金鑰與模型設定檔不會改變。\n\n只是填進畫面，按「儲存設定」才會保存；按「還原」或離開設定頁就維持原本的設定。')) return;
       fillModelDefaults(await getDefaults());
@@ -533,7 +565,7 @@ async function openSettings() {
           [[50, '50%'], [60, '60%'], [70, '70%（建議）'], [80, '80%'], [90, '90%']])),
         h('label', {}, h('span', {}, '壓縮後保留多少原文'), f.compress_keep = optSel(s.compress_keep ?? 35,
           [[20, '20%'], [30, '30%'], [35, '35%（建議）'], [40, '40%'], [50, '50%']]))),
-      h('p', { class: 'muted small-note' }, '「可用空間」是上下文長度扣掉回應、系統提示、角色設定與記憶之後，留給聊天紀錄的部分。超過門檻時，較舊的對話會整理進記憶，然後不再送出原文，只保留最近一段（切在你的發言前面，不會把一組問答拆開）；被移出的對話一定已經在記憶裡。一次壓一大批，之後好一陣子提示詞開頭都不變，快取可以重用。壓縮會另外呼叫 AI（使用目前的模型），通常在回應完成後於背景進行；存檔裡的原文都會保留。token 估算會用 API 回報的實際用量自動校正。'),
+      h('p', { class: 'muted small-note' }, '「可用空間」是上下文長度扣掉回應、系統提示、角色設定與記憶之後，留給聊天紀錄的部分。超過門檻時，較舊的對話會整理進記憶，然後不再送出原文，只保留最近一段（切在你的發言前面，不會把一組問答拆開）；被移出的對話一定已經在記憶裡。一次壓一大批，之後好一陣子提示詞開頭都不變，快取可以重用。壓縮會另外呼叫 AI（使用目前的模型；「API 設定」選了輔助模型時改用它），通常在回應完成後於背景進行；存檔裡的原文都會保留。token 估算會用 API 回報的實際用量自動校正。'),
       h('label', {}, h('span', {}, '整理記憶用的指令（{{char}}、{{user}} 可用）'), f.mem_prompt = h('textarea', { rows: 8, value: s.memory_prompt })),
       h('p', { class: 'muted small-note' }, '在對話頁按「記憶」可以檢視、手動修改或立即整理。關閉自動壓縮時，聊天紀錄太長就只會依上下文長度裁掉最舊的部分。'),
       // 記憶庫：整理記憶時一起把舊對話的細節存成條目，對話提到關鍵字時才回想（lib/memory.js）
@@ -797,7 +829,7 @@ async function openSettings() {
       updStatus,
       h('div', { class: 'btns' }, updBtn),
       h('label', { class: 'check' }, updAuto, '每次啟動時自動檢查新版本'),
-      h('p', { class: 'muted small-note' }, '只會連到 GitHub 查詢最新的版本號，不會送出你的任何資料，也不會自動下載或安裝；有新版本時，底部的「設定」與這個分頁會出現小紅點。')),
+      h('p', { class: 'muted small-note' }, '只會連到 GitHub 查詢最新的版本號，不會送出你的任何資料，也不會自動下載或安裝；第一次檢測到某個新版本時會跳出提醒視窗（每個版本只跳一次），之後底部的「設定」與這個分頁會出現小紅點。')),
     h('fieldset', {}, h('legend', {}, '連結'),
       h('ul', { class: 'about-links' },
         h('li', {}, link(REPO, 'GitHub 專案頁面'), h('span', { class: 'muted' }, '：原始碼與說明')),
@@ -847,6 +879,8 @@ async function openSettings() {
       history_cap_char: +f.history_cap_char.value, history_cap_world: +f.history_cap_world.value,
       compress_threshold: +f.compress_threshold.value, compress_keep: Math.min(+f.compress_keep.value, +f.compress_threshold.value - 10),
       backup_keep: +f.backup_keep.value, trash_days: +f.trash_days.value, chat_render: +f.chat_render.value, external_images: f.ext_img.checked,
+      aux_profile: f.aux_profile.value, aux_director: f.aux_director.checked, aux_memory: f.aux_memory.checked,
+      aux_organize: f.aux_organize.checked, aux_fallback: f.aux_fallback.checked,
       ...user,
       reply_language: f.reply_language.value,
       language_custom: f.reply_language.value === 'custom' ? f.language_note.value : '',

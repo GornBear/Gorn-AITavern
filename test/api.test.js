@@ -1478,6 +1478,20 @@ function rawReq(method, url, headers = {}, body) {
     r = await j('PUT', '/api/settings', { update_check: false });
     ok(r.data.settings.update_check === false, '可以關閉自動檢查更新');
     await j('PUT', '/api/settings', { update_check: true });
+    // 第一次檢測到新版本：跳出提醒視窗，關掉後記下版本（update_notified），之後只顯示小紅點與小提示
+    ok((await j('GET', '/api/settings')).data.settings.update_notified === '', '更新提醒視窗：一開始還沒跳過');
+    r = await j('PUT', '/api/settings', { update_notified: 99 });
+    ok(r.status === 400, '更新提醒視窗：記下的版本要是文字', r.status);
+    r = await j('PUT', '/api/settings', { update_notified: '99.0.0' });
+    ok(r.status === 200 && (await j('GET', '/api/settings')).data.settings.update_notified === '99.0.0', '更新提醒視窗：關掉後記下這個版本');
+    await j('PUT', '/api/settings', { update_notified: '' });
+    {
+      const mainJs = fs.readFileSync(path.join(PROJ, 'public/js/main.js'), 'utf8');
+      const coreJs = fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8');
+      ok(/update_notified !== u\.latest\) openUpdatePopup\(u\)/.test(mainJs) && /!guide && !r\.corrupt/.test(mainJs)
+        && /function openUpdatePopup[\s\S]{0,400}update_notified: u\.latest/.test(coreJs),
+      '更新提醒視窗：每個新版本只跳一次（引導開著、設定損毀時不跳），關掉時記下版本');
+    }
     // 版本號比較：後面帶 -beta 的比正式版舊（beta 版的使用者才收得到正式版的更新）
     const { isNewerVersion: nv } = require(path.join(PROJ, 'lib/version.js'));
     ok(nv('2.0.0', '2.0.0-beta') && !nv('2.0.0-beta', '2.0.0') && nv('2.0.0-beta', '1.9.9') && nv('v2.0.1', '2.0.0') && !nv('2.0.0', '2.0.0')
@@ -3522,6 +3536,135 @@ function rawReq(method, url, headers = {}, body) {
     const pv = fs.readFileSync(path.join(PROJ, 'tools/preview.js'), 'utf8');
     ok(launch.configurations.every(cf => cf.port !== 8000) && /TAVERN_DATA_DIR/.test(pv) && /TAVERN_CONFIG/.test(pv) && /8123/.test(pv)
       && /os'\)\.tmpdir\(\)/.test(pv) && !/'data', 'preview'/.test(pv), '預覽設定：用 8123 與暫存資料夾（不寫進專案的 data/）');
+  }
+
+  // ===== 輔助模型：導演、整理記憶、整理角色卡規則改用另一個模型設定檔（自己的位址、金鑰、模型） =====
+  {
+    const callsFile = path.join(LOGDIR, 'calls.log');
+    const calls = () => (fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+    const callsSince = n => calls().slice(n);
+    const isAux = c => c.url.startsWith('/aux/') && c.auth === 'Bearer KEY_AUX' && c.model === 'mock-aux';
+    const isMain = c => c.url === '/v1/chat/completions' && c.model === 'mock-a' && c.auth !== 'Bearer KEY_AUX';
+    await j('PUT', '/api/settings', { provider: 'openai', openai: { base_url: MOCK + '/v1', model: 'mock-a' }, memory_enabled: true, memory_auto: false, archive_enabled: true });
+    const mainId = (await j('GET', '/api/profiles')).data.active;
+    // 建立設定檔會切換過去：建好再切回主模型
+    const mkProf = async (name, fields, key) => {
+      const pid = (await j('POST', '/api/profiles', { name, fields: { retry_max: 0, ...fields }, key })).data.id;
+      await j('POST', `/api/profiles/${mainId}/apply`);
+      return pid;
+    };
+    const auxId = await mkProf('快速', { provider: 'openai', openai: { base_url: MOCK + '/aux/v1', model: 'mock-aux' }, max_tokens: 2000, context_tokens: 9000 }, 'KEY_AUX');
+    const downId = await mkProf('會壞', { provider: 'openai', openai: { base_url: MOCK + '/aux/v1', model: 'down' } }, 'KEY_AUX');
+    const nokeyId = await mkProf('沒金鑰', { provider: 'anthropic', anthropic: { model: 'claude-haiku-5-5' } }, '');
+    let st = (await j('GET', '/api/settings')).data.settings;
+    ok(st.active_profile === mainId && st.openai.model === 'mock-a' && st.aux_profile === '' && st.aux_director && st.aux_memory && !st.aux_organize && st.aux_fallback,
+      '輔助模型：預設不使用，勾選導演與整理記憶、失敗時改用主模型', JSON.stringify({ a: st.active_profile === mainId, m: st.openai.model, ap: st.aux_profile }));
+    r = await j('PUT', '/api/settings', { aux_profile: 'nope' });
+    ok(r.status === 400, '輔助模型：不存在的設定檔被拒絕', r.status);
+    r = await j('PUT', '/api/settings', { aux_memory: 'yes' });
+    ok(r.status === 400, '輔助模型：勾選欄位要是 true／false', r.status);
+    r = await j('PUT', '/api/settings', { aux_profile: auxId });
+    ok(r.status === 200 && r.data.settings.aux_profile === auxId, '輔助模型：選好設定檔');
+    // 切換主模型的設定檔不會改到輔助模型（不存進設定檔）
+    await j('POST', `/api/profiles/${downId}/apply`); await j('POST', `/api/profiles/${mainId}/apply`);
+    st = (await j('GET', '/api/settings')).data.settings;
+    ok(st.aux_profile === auxId && st.openai.model === 'mock-a' && !(st.profiles.find(p => p.id === mainId) || {}).aux_profile, '輔助模型：切換主模型的設定檔不會改到它', JSON.stringify({ ap: st.aux_profile }));
+
+    // 導演交給輔助模型，角色照樣用主模型
+    const auxChar = (await j('POST', '/api/characters', { data: { name: '輔助測試', first_mes: '你好' } })).data;
+    const aw = (await j('POST', '/api/bigworlds', { data: { name: '輔助模型鎮', turn_mode: 'turns', max_replies: 1, members: [{ id: auxChar.id }] } })).data;
+    const akey = 'world-' + aw.id;
+    const achat = (await j('POST', `/api/characters/${akey}/chats`, {})).data;
+    let n0 = calls().length;
+    await gen({ char_id: akey, chat_id: achat.id, mode: 'normal', user_message: '開始吧' });
+    let cs = callsSince(n0);
+    const dirCall = cs.find(c => c.last.includes('[導演指示'));
+    const spkCall = cs.find(c => !c.last.includes('[導演指示'));
+    ok(dirCall && isAux(dirCall) && spkCall && isMain(spkCall), '輔助模型：導演用輔助模型（自己的位址與金鑰），角色用主模型', JSON.stringify(cs.map(c => [c.url, c.model, c.auth])));
+    // 不勾導演：導演也用主模型
+    await j('PUT', '/api/settings', { aux_director: false });
+    n0 = calls().length;
+    await gen({ char_id: akey, chat_id: achat.id, mode: 'normal', user_message: '繼續' });
+    cs = callsSince(n0);
+    ok(cs.length >= 2 && cs.every(isMain), '輔助模型：沒勾導演時，導演用主模型', JSON.stringify(cs.map(c => [c.url, c.model])));
+    await j('PUT', '/api/settings', { aux_director: true });
+
+    // 整理記憶交給輔助模型
+    const mk = k => Array.from({ length: 6 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `輔助記憶 ${k} ${i}`, time: 5000 + i }));
+    const mchat = (await j('POST', `/api/characters/${auxChar.id}/chats`, {})).data.id;
+    const murl = `/api/characters/${auxChar.id}/chats/${mchat}`;
+    await j('PUT', murl, { messages: mk('a'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    let mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && mr.data.memory_upto === 6 && cs.length === 1 && isAux(cs[0]) && cs[0].last.includes('[目前的記憶]'),
+      '輔助模型：整理記憶用輔助模型', JSON.stringify({ s: mr.status, upto: mr.data.memory_upto, cs: cs.map(c => [c.url, c.model]) }));
+    // 輔助模型出錯：改用主模型再整理一次
+    await j('PUT', '/api/settings', { aux_profile: downId });
+    await j('PUT', murl, { messages: mk('b'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && mr.data.memory_upto === 6 && cs.length === 2 && cs[0].model === 'down' && cs[0].url.startsWith('/aux/') && isMain(cs[1]),
+      '輔助模型出錯：改用主模型再整理一次', JSON.stringify({ s: mr.status, cs: cs.map(c => [c.url, c.model]) }));
+    // 關閉「改用主模型」：直接回報錯誤，錯誤訊息寫出是哪個輔助模型
+    await j('PUT', '/api/settings', { aux_fallback: false });
+    await j('PUT', murl, { messages: mk('c'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status >= 400 && /輔助模型「會壞」/.test(mr.data.error) && cs.length === 1 && (await j('GET', murl)).data.memory_upto === 0,
+      '輔助模型出錯而且不改用主模型：回報錯誤（寫出設定檔名稱），記憶不動', JSON.stringify({ s: mr.status, e: mr.data.error, n: cs.length }));
+    await j('PUT', '/api/settings', { aux_fallback: true, aux_profile: auxId, aux_memory: false });
+    await j('PUT', murl, { messages: mk('d'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && cs.length === 1 && isMain(cs[0]), '輔助模型：沒勾整理記憶時用主模型', JSON.stringify(cs.map(c => [c.url, c.model])));
+    await j('PUT', '/api/settings', { aux_memory: true });
+    // 選的就是使用中的設定檔：等於跟主模型相同
+    await j('PUT', '/api/settings', { aux_profile: mainId });
+    await j('PUT', murl, { messages: mk('e'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && cs.length === 1 && isMain(cs[0]), '輔助模型：選的是使用中的設定檔時，就用主模型', JSON.stringify(cs.map(c => [c.url, c.model])));
+
+    // 整理角色卡規則：預設不交給輔助模型；勾選後用輔助模型
+    const orgBody = (extra = {}) => ({ world_prompt: '', members: [{ id: auxChar.id, sys_mode: 'custom', sys_custom: '輔助規則' }], ...extra });
+    await j('PUT', '/api/settings', { aux_profile: auxId });
+    r = await j('POST', '/api/bigworlds/organize-rules', orgBody({ estimate_only: true }));
+    ok(r.data.model === 'mock-a' && !r.data.aux, '整理角色卡規則：預設用主模型', JSON.stringify(r.data));
+    await j('PUT', '/api/settings', { aux_organize: true });
+    r = await j('POST', '/api/bigworlds/organize-rules', orgBody({ estimate_only: true }));
+    ok(r.data.problem === '' && r.data.model === 'mock-aux' && r.data.aux === '快速', '整理角色卡規則：勾選後預估顯示輔助模型', JSON.stringify(r.data));
+    n0 = calls().length;
+    r = await j('POST', '/api/bigworlds/organize-rules', orgBody());
+    cs = callsSince(n0);
+    ok(r.status === 200 && cs.length === 1 && isAux(cs[0]), '整理角色卡規則：用輔助模型呼叫', JSON.stringify({ s: r.status, cs: cs.map(c => [c.url, c.model]) }));
+    // 輔助模型沒有金鑰：有開「改用主模型」就直接用主模型；沒開就回報是輔助模型沒設定好
+    await j('PUT', '/api/settings', { aux_profile: nokeyId });
+    r = await j('POST', '/api/bigworlds/organize-rules', orgBody({ estimate_only: true }));
+    ok(r.data.problem === '' && r.data.model === 'mock-a' && !r.data.aux, '整理角色卡規則：輔助模型沒有金鑰時改用主模型', JSON.stringify(r.data));
+    await j('PUT', '/api/settings', { aux_fallback: false });
+    r = await j('POST', '/api/bigworlds/organize-rules', orgBody({ estimate_only: true }));
+    ok(/輔助模型「沒金鑰」尚未設定 API 金鑰/.test(r.data.problem), '整理角色卡規則：輔助模型沒有金鑰、也不改用主模型時回報原因', JSON.stringify(r.data));
+    await j('PUT', '/api/settings', { aux_fallback: true, aux_organize: false });
+
+    // 刪掉輔助模型用的設定檔：改回「不使用」
+    await j('PUT', '/api/settings', { aux_profile: auxId });
+    await j('DELETE', `/api/profiles/${auxId}`);
+    st = (await j('GET', '/api/settings')).data.settings;
+    ok(st.aux_profile === '' && st.active_profile === mainId, '刪掉輔助模型用的設定檔：輔助模型改回不使用', JSON.stringify({ ap: st.aux_profile }));
+    for (const pid of [downId, nokeyId]) await j('DELETE', `/api/profiles/${pid}`);
+    await j('DELETE', `/api/bigworlds/${aw.id}`);
+    await j('DELETE', `/api/characters/${auxChar.id}`);
+
+    // 設定頁：輔助模型由「儲存設定」存，不放進模型設定檔的欄位
+    const sj = fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8');
+    const profFields = src => /const PROFILE_FIELDS = \[([^\]]*)\]/.exec(src)[1];
+    ok(/aux_profile: f\.aux_profile\.value/.test(sj) && !/aux_/.test(profFields(sj)) && !/aux_/.test(profFields(fs.readFileSync(path.join(PROJ, 'lib/storage.js'), 'utf8'))),
+      '設定頁：輔助模型存成全域設定（不在模型設定檔的欄位裡）');
   }
 
   console.log(`\n${pass} passed, ${failN} failed`);

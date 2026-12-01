@@ -64,6 +64,9 @@ http.createServer((req, res) => {
     if (req.url.endsWith('/models')) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ data: [{ id: 'mock-b' }, { id: 'mock-a' }] })); }
     const body = JSON.parse(b || '{}');
     fs.writeFileSync(LOG, JSON.stringify(body, null, 2));
+    // 每次生成請求打到哪個位址、帶哪把金鑰、用哪個模型（測試輔助模型有沒有走對 API）
+    fs.appendFileSync(path.join(DIR, 'calls.log'), JSON.stringify({ url: req.url, auth: req.headers.authorization || '', model: body.model,
+      last: String((body.messages || []).at(-1)?.content || '').slice(0, 300) }) + '\n');
     // 模擬 LM Studio 的 Jinja 模板：system 只能在最前面
     if ((body.messages || []).some((m, i) => m.role === 'system' && i > 0)) {
       res.writeHead(500, { 'Content-Type': 'application/json' });

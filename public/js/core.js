@@ -808,6 +808,29 @@ function markUpdateDot() {
   document.querySelector('#tabbar [data-tab="settings"]')?.classList.toggle('has-dot', on);
   document.querySelector('.tabs .about-tab')?.classList.toggle('has-dot', on);
 }
+/**
+ * 第一次檢測到某個新版本時跳出的提醒視窗（見 main.js）：版本、更新內容與「前往下載」。
+ * 用任何方式關掉（按鈕、Esc、點外面）都記下這個版本（update_notified），之後只顯示小紅點與小提示；再出更新的版本時會再跳一次
+ */
+function openUpdatePopup(u) {
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true); ov.remove();
+    api('PUT', '/api/settings', { update_notified: u.latest }).then(r => { state.settings = r.settings; }).catch(() => {});
+  };
+  const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+  const dl = h('button', { type: 'button', class: 'primary', title: u.url, onclick: () => { openLink(u.url); close(); } }, ic('download', '前往下載'));
+  const ov = h('div', { class: 'crop-overlay', onmousedown: e => { if (e.target === ov) close(); } },
+    h('div', { class: 'crop-box ask-box update-popup', role: 'alertdialog' },
+      h('h3', {}, `有新版本：v${u.latest}`),
+      h('p', { class: 'ask-note' }, `目前使用的是 v${u.current}。`),
+      u.notes ? h('details', { class: 'update-notes', open: true }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body' }, u.notes)) : null,
+      h('p', { class: 'ask-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
+      h('p', { class: 'ask-note' }, '這個視窗只會出現一次；之後可以到「設定 → 關於」查看（有新版本時會有小紅點）。'),
+      h('div', { class: 'ask-btns' }, h('button', { type: 'button', onclick: close }, '稍後再說'), dl)));
+  document.addEventListener('keydown', onKey, true);
+  document.body.append(ov);
+  dl.focus();
+}
 const fmtCap = v => (v > 0 ? `${Math.round(v / 1000)}k tokens` : '不限');
 
 // ===================== 外觀（動畫、背景、主題色、字級） =====================
