@@ -3796,6 +3796,12 @@ function rawReq(method, url, headers = {}, body) {
     ok(/id="memBadge"/.test(html) && /function renderMemBadge/.test(cj) && /memory-status/.test(cj) && /dataFolderBtn\(\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8')),
       '畫面：頁首有記憶狀態指示（輪詢只問這段對話），設定頁有開啟 userdata 資料夾的按鈕');
 
+    // 自訂背景圖：畫在固定的獨立圖層，不用 background-attachment: fixed（有些顯示卡重畫時會留下白色細絲）
+    const css = fs.readFileSync(path.join(PROJ, 'public/style.css'), 'utf8');
+    const imgRule = /html\[data-bg="image"\]::before \{([^}]*)\}/.exec(css)?.[1] || '';
+    ok(/var\(--bg-image/.test(imgRule) && /translateZ\(0\)/.test(imgRule) && !/var\(--bg-image[^;]*\bfixed\b/.test(css) && /:not\(\[data-bg="image"\]\)::before \{ display: none; \}/.test(css),
+      '自訂背景圖：用固定的獨立圖層顯示（不用 background-attachment: fixed）');
+
     await j('PUT', '/api/settings', { memory_auto: before.memory_auto, memory_enabled: before.memory_enabled });
     await j('DELETE', `/api/characters/${ch.id}`);
   }

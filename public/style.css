@@ -36,10 +36,16 @@ body { background: transparent; }
 /* 外觀設定：背景（stars 星空／night 夜空漸層／plain 純色／image 自訂圖片）；後三種不顯示星星 */
 html[data-bg]:not([data-bg="stars"]) body::before,
 html[data-bg]:not([data-bg="stars"]) body::after,
-html[data-bg]:not([data-bg="stars"])::before { display: none; }
+html[data-bg]:not([data-bg="stars"]):not([data-bg="image"])::before { display: none; }
 html[data-bg="plain"] { background: var(--bg); }
-html[data-bg="image"] {
-  background: linear-gradient(rgba(5, 8, 20, var(--bg-dim, .55)), rgba(5, 8, 20, var(--bg-dim, .55))), var(--bg-image, none) center / cover no-repeat fixed, var(--bg);
+/* 自訂圖片：畫在固定在畫面上的獨立圖層（html::before，星空模式放亮星的那一層），不用 background-attachment: fixed。
+   fixed 的背景每次捲動、畫面局部更新時都要重新縮放這張大圖，有些顯示卡會在重畫的接縫留下白色細絲；
+   獨立圖層只在視窗大小改變時重畫，捲動時整張直接搬移 */
+html[data-bg="image"] { background: var(--bg); }
+html[data-bg="image"]::before {
+  background: linear-gradient(rgba(5, 8, 20, var(--bg-dim, .55)), rgba(5, 8, 20, var(--bg-dim, .55))), var(--bg-image, none) center / cover no-repeat;
+  animation: none; opacity: 1;
+  transform: translateZ(0); will-change: transform; backface-visibility: hidden; /* 自己一個合成圖層 */
 }
 /* 星星：三層。body::before 是滿天的小星星（不動）；body::after 與 html::before 是比較亮、帶光暈的星星，
    以不同的節奏、錯開的時間閃爍 */
