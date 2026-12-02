@@ -533,7 +533,8 @@ async function openSettings() {
     } }, ic('eraser', '清理快取'))),
     h('p', { class: 'muted small-note' }, '只清網頁、程式碼與繪圖的快取（下次開啟時會重新建立，第一次可能稍慢），不會動到角色、對話、設定，也不會清掉輸入框的草稿。'));
 
-  const dataPane = h('div', { class: 'form' }, keyWarning(), backupBox, trashBox, runtimeBox, cacheBox);
+  // 開啟 userdata 資料夾：放在最上方（警告下面、備份之前）獨立一排，只在執行酒館的這台電腦顯示
+  const dataPane = h('div', { class: 'form' }, keyWarning(), dataFolderBtn(), backupBox, trashBox, runtimeBox, cacheBox);
 
   const promptPane = h('div', { class: 'form' },
     // 對話語言：伺服器依選擇，在每次送出內容的最後加上該語言寫的提醒（lib/prompt.js 的 LANGUAGES）。
@@ -576,7 +577,7 @@ async function openSettings() {
         h('label', {}, h('span', {}, '比對最近幾則訊息'), f.archive_scan = optSel(s.archive_scan ?? 4,
           [[2, '2 則'], [4, '4 則（建議）'], [6, '6 則'], [8, '8 則'], [12, '12 則']]))),
       h('p', { class: 'muted small-note' }, '記憶只有一份、有長度上限，長篇劇情早期的細節會被精簡掉。記憶庫把每段舊對話的細節存成條目（標題、關鍵字、內容），平常不送給 AI；最近幾則訊息提到條目的關鍵字時，才放在聊天紀錄後面讓 AI 回想，不用另外呼叫 AI，也不影響提示詞開頭的快取。'
-        + '有記憶庫的對話，聊天紀錄會固定讓出上面設定的空間給回想。整理時記錄員會多寫一些內容（只在壓縮或手動整理時）；模型沒照格式寫時，就和沒有記憶庫時一樣只更新記憶。在對話頁的「記憶 → 記憶庫」可以檢視與修改條目。')),
+        + '有記憶庫的對話，聊天紀錄會固定讓出上面設定的空間給回想（最多上下文長度的 1/10，上下文小的本機模型不會被吃掉太多）。整理時記錄員會多寫一些內容（只在壓縮或手動整理時）；模型沒照格式寫時，就和沒有記憶庫時一樣只更新記憶。在對話頁的「記憶 → 記憶庫」可以檢視與修改條目。')),
     h('fieldset', {}, h('legend', {}, '全域世界書（對所有角色生效）'),
       worldChecks.length ? worldChecks : h('p', { class: 'muted' }, '尚無世界書，可在「世界書」中建立或匯入。')),
     resetRow(async () => {
@@ -809,8 +810,9 @@ async function openSettings() {
     updStatus.append(
       h('p', { class: 'update-new' }, `有新版本：v${u.latest}（目前 v${u.current}）`),
       h('div', { class: 'btns' }, h('button', { type: 'button', class: 'success', title: u.url, onclick: () => openLink(u.url) }, ic('download', '前往下載'))),
-      u.notes ? h('details', { class: 'update-notes' }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body' }, u.notes)) : null,
-      h('p', { class: 'muted small-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'));
+      u.notes ? h('details', { class: 'update-notes' }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body mtext', html: formatText(u.notes) })) : null,
+      h('p', { class: 'muted small-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
+      dataFolderBtn());
   };
   async function runUpdateCheck(force) {
     renderUpdate(null, true); updBtn.disabled = true;

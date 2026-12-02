@@ -305,7 +305,7 @@ async function openWorldEditor(id) {
 
 /** back：按上一頁時回到哪個視窗（從角色介紹打開時回到介紹） */
 // ===================== 狀態欄的欄位編輯器（角色編輯頁「狀態欄」分頁） =====================
-// 欄位定義存在角色卡 extensions.ai_tavern_status（server 的 lib/status.js 會再整理一次）。設計稿：docs/狀態欄設計稿.md
+// 欄位定義存在角色卡 extensions.ai_tavern_status（server 的 lib/status.js 會再整理一次）
 const STATUS_EXT = 'ai_tavern_status';
 const STATUS_LIMITS = { fields: 12, name: 20, hint: 200, initial: 200 }; // 和 lib/status.js 相同
 // 預設範本：套用後就是一般欄位，可以再改，不會再跟範本連動
@@ -427,7 +427,7 @@ function statusFieldsEditor(lists, { world = false } = {}) {
 
 // ===================== 表情圖編輯（角色編輯頁「表情圖」分頁） =====================
 // 圖片放在角色資料夾的 expressions/，新增、改名、刪除、匯入當下就存（不用按「儲存」）；
-// 「預設表情」存在角色卡上（extensions.ai_tavern_expressions），跟著「儲存」一起存。設計稿 6.3 節
+// 「預設表情」存在角色卡上（extensions.ai_tavern_expressions），跟著「儲存」一起存
 /** 表情名稱（和 lib/expressions.js 的 cleanName 同樣規則的簡化版：只用來事先檢查同名） */
 const EXPR_ALIASES = { embarrassment: 'shy', nervousness: 'nervous' }; // 和 lib/expressions.js 的 ALIASES 相同
 const exprNameOf = file => {

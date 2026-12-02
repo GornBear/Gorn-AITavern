@@ -246,7 +246,7 @@ input.card-order-input { position: absolute; top: 8px; left: 8px; z-index: 2; wi
 
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 
-/* ----- 狀態欄面板（對話頁右側；設計稿：docs/狀態欄設計稿.md） ----- */
+/* ----- 狀態欄面板（對話頁右側） ----- */
 /* 頁首以下分成左右兩塊：訊息與輸入區｜狀態欄面板。面板不佔頁首的寬度，頁首的選單與「對話設定」不受影響 */
 #chatBody { flex: 1; display: flex; min-height: 0; position: relative; overflow: hidden; } /* overflow：收起時滑到右邊外面的面板不會撐出捲軸 */
 #chatCol { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
@@ -378,6 +378,17 @@ button.ex-item.ex-empty:hover { border-color: var(--accent); color: var(--accent
 .chat-title .title-edit { width: 14px; height: 14px; margin-left: 6px; vertical-align: -1px; opacity: 0; color: var(--muted); }
 .chat-title:hover .title-edit { opacity: 1; }
 .chat-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } /* 太長顯示…，不換行撐高頁首 */
+/* 記憶狀態指示（chat.js 的 renderMemBadge）：整理中＝一般、待處理＝金色、失敗＝紅色 */
+.mem-badge { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 3px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); white-space: nowrap; }
+.mem-badge[hidden] { display: none; }
+.mem-badge svg { width: 14px; height: 14px; }
+.mem-badge.warn { color: var(--quote); border-color: color-mix(in srgb, var(--quote) 55%, transparent); }
+.mem-badge.err { color: var(--danger); border-color: var(--danger); }
+/* 記憶視窗最上方的狀態說明 */
+.mem-alert { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; margin-bottom: 10px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--quote) 55%, transparent); font-size: 13px; }
+.mem-alert.err { border-color: var(--danger); }
+.mem-alert svg { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--quote); }
+.mem-alert.err svg { color: var(--danger); }
 @container (max-width: 760px) { .pick-label { display: none; } } /* 頁首比較窄時，思考選單只留圖示，標題多一點空間 */
 /* 對話頁右上角的模型選單 */
 .model-pick { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 230px; min-width: 0; padding: 0 4px 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); color: var(--muted); }
@@ -960,6 +971,7 @@ html[data-motion="off"] details::details-content { transition: none; }
   /* 頁首：手機寬度放不下全部，縮小內距、間距，思考與模型選單縮到只剩圖示；標題至少留一點寬度、副標題太長顯示…
      （不然標題會被擠成 0 寬，副標題變成一個字一行把頁首撐高）。「對話設定」維持原樣 */
   #chatHead { padding: 8px 10px; gap: 6px; }
+  .mem-badge { padding: 4px 6px; } .mem-badge .mb-label { display: none; } /* 窄畫面只留圖示 */
   .head-info { min-width: 64px; }
   .chat-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #chatHead .model-pick { padding: 0 2px 0 6px; }

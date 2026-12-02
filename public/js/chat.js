@@ -39,6 +39,7 @@ async function enterChat(charId, chatId) {
   state.renderChat = null; // 每次打開對話都依設定重新決定先畫幾則
   state.profiles = null; // 模型設定檔可能在設定頁改過：打開對話時重新讀一次
   renderSide(); renderHead(); renderMessages();
+  if (chat.memory_updating) watchMemory(charId, chatId); // 背景正在整理記憶：記憶狀態指示顯示「整理中」，完成後更新
   $('#input').focus();
   // 從搜尋結果打開：捲到那則訊息
   const pj = state.pendingJump;
@@ -237,6 +238,7 @@ function renderHead() {
     : `與 ${state.char.data.name} 的對話`;
   $('#chatSub').textContent = `${who}｜${state.chat.messages.length} 則｜${memInfo(state.chat)}`;
   document.title = `AI酒館－${state.char.data.name}`; // 對話中：AI酒館 後面接角色（或世界）名稱
+  renderMemBadge();
   renderStatusPanel();
 }
 /** 把文字元素換成輸入框就地改名：Enter 儲存、Esc 取消 */
@@ -618,29 +620,65 @@ const memInfo = c => {
   return `記憶已整理 ${upto}/${c.messages.length} 則` + (n ? `｜記憶庫 ${n} 則` : '');
 };
 /** 記憶相關的欄位從伺服器回傳的對話抄過來（回傳裡沒有的欄位拿掉：例如記憶庫清空了） */
-const MEM_FIELDS = ['memory', 'memory_archive', 'memory_upto', 'memory_cut', 'memory_updated', 'memory_prev'];
+const MEM_FIELDS = ['memory', 'memory_archive', 'memory_upto', 'memory_cut', 'memory_updated', 'memory_prev', 'memory_error', 'memory_partial', 'memory_stale'];
 function syncMemory(dst, src) {
   for (const k of MEM_FIELDS) { if (k in src) dst[k] = src[k]; else delete dst[k]; }
 }
-/** 背景自動更新記憶時，在標題列顯示進度，完成後更新 */
-async function watchMemory(charId, chatId, label = '正在背景壓縮舊對話（整理進記憶）…') {
+// ---------- 記憶狀態指示（頁首的小標籤；沒事時不顯示） ----------
+/**
+ * 這段對話記憶的狀態：null＝沒事；否則 { cls, icon, label, text }。
+ * 優先順序：整理中 → 上次整理失敗（memory_error）→ 從頭整理沒有完成（memory_partial）→ 整理過的訊息被改過、記憶還是舊的（memory_stale）
+ */
+function memoryState(c, updating) {
+  if (!c) return null;
+  if (updating) return { cls: '', icon: 'loader-circle', spin: true, label: '記憶整理中', text: '正在背景整理記憶（或把舊對話壓縮進記憶），完成後會自動更新。' };
+  if (c.memory_error) return { cls: 'err', icon: 'triangle-alert', label: '記憶整理失敗',
+    text: `${fmtTime(c.memory_error.time)} 整理記憶失敗：${c.memory_error.message}\n記憶維持失敗前的內容。可以按記憶視窗下方的「${c.memory_error.full ? '全部重新整理' : 'AI 整理新訊息'}」再試一次。` };
+  if (c.memory_partial) return { cls: 'warn', icon: 'triangle-alert', label: '記憶只整理一半',
+    text: `上次從頭重新整理沒有完成，記憶只涵蓋到第 ${Math.min(c.memory_upto || 0, c.messages.length)} 則（更早的劇情不受影響，之後的訊息會照常送給 AI）。可以按「全部重新整理」再整理一次，或「換回上一版」回到整理前的記憶。` };
+  if (c.memory_stale && c.memory?.trim()) return { cls: 'warn', icon: 'refresh-cw', label: '記憶待更新',
+    text: '已經整理進記憶的訊息被修改或刪除，記憶裡還是原本的內容。要整理的量不多時，下次產生回應後會自動重新整理；量很大（要呼叫很多次 API）時不會自動進行，請在記憶視窗按「全部重新整理」，看過估算再決定。' };
+  return null;
+}
+function renderMemBadge() {
+  const b = $('#memBadge');
+  if (!b) return;
+  const st = state.chat && state.settings?.memory_enabled !== false ? memoryState(state.chat, state.memUpdating === state.chatId) : null;
+  b.hidden = !st;
+  if (!st) return;
+  b.className = 'mem-badge ' + st.cls;
+  b.replaceChildren(icon(st.icon, st.spin ? 'spin' : ''), h('span', { class: 'mb-label' }, st.label));
+  b.title = st.text + '\n點一下打開記憶視窗';
+}
+$('#memBadge').onclick = () => { if (state.chat) openMemory().catch(fail); };
+/**
+ * 背景整理記憶時：記憶狀態指示顯示「整理中」，每 3 秒問一次伺服器（只問這段對話，伺服器不用讀對話檔），
+ * 完成後讀一次對話、更新記憶欄位（成功、失敗或只整理一半都會顯示在指示上）
+ */
+const memWatching = new Set();
+async function watchMemory(charId, chatId) {
+  const key = `${charId}/${chatId}`;
   const here = () => state.char?.id === charId && state.chatId === chatId;
-  if (here()) $('#chatSub').textContent += '｜' + label;
-  for (let i = 0; i < 100; i++) {
-    await new Promise(r => setTimeout(r, 3000));
-    const all = await api('GET', '/api/chats').catch(() => null);
-    const c = all?.find(x => x.char.id === charId && x.id === chatId);
-    if (c && c.memory_updating) continue;
-    if (here() && !state.generating) {
-      const fresh = await api('GET', `/api/characters/${charId}/chats/${chatId}`).catch(() => null);
-      if (fresh && here()) {
-        syncMemory(state.chat, fresh);
-        if (fresh.deleted) state.chat.deleted = fresh.deleted; else delete state.chat.deleted; // 重新整理後「已整理進記憶」的標記會變
-        renderHead();
-      }
+  if (here()) { state.memUpdating = chatId; renderMemBadge(); }
+  if (memWatching.has(key)) return; // 已經在看了
+  memWatching.add(key);
+  try {
+    for (let i = 0; i < 600; i++) { // 最多約 30 分鐘（很長的對話從頭整理要很久）
+      await new Promise(r => setTimeout(r, 3000));
+      const st = await api('GET', `/api/characters/${charId}/chats/${chatId}/memory-status`).catch(() => null);
+      if (!st?.updating) break;
+      if (here() && state.memUpdating !== chatId) { state.memUpdating = chatId; renderMemBadge(); } // 切走又切回來
     }
-    return;
-  }
+  } finally { memWatching.delete(key); }
+  if (!here()) return;
+  if (state.memUpdating === chatId) state.memUpdating = null;
+  const fresh = !state.generating ? await api('GET', `/api/characters/${charId}/chats/${chatId}`).catch(() => null) : null;
+  if (fresh && here()) {
+    syncMemory(state.chat, fresh);
+    if (fresh.deleted) state.chat.deleted = fresh.deleted; else delete state.chat.deleted; // 重新整理後「已整理進記憶」的標記會變
+    renderHead();
+    if (fresh.memory_error && Date.now() - fresh.memory_error.time < 60000) toast(`背景整理記憶失敗：${fresh.memory_error.message}`, true, 9000);
+  } else renderMemBadge();
 }
 async function openMemory() {
   const charId = state.char.id, chatId = state.chatId;
@@ -661,6 +699,23 @@ async function openMemory() {
   };
   ta.addEventListener('input', () => updInfo(chat));
   updInfo(chat);
+  // 記憶狀態（整理中、失敗、只整理一半、待更新）：視窗最上方說明，和頁首的指示同一套文字
+  const alertBox = h('div');
+  const paintAlert = () => {
+    const st = memoryState(chat, state.memUpdating === chatId);
+    alertBox.replaceChildren(...(st ? [h('div', { class: 'mem-alert' + (st.cls === 'err' ? ' err' : ''), role: 'status' },
+      icon(st.icon, st.spin ? 'spin' : ''), h('div', { style: 'white-space: pre-line' }, h('b', {}, st.label), '：' + st.text))] : []));
+  };
+  paintAlert();
+  /** 整理失敗後：重新讀一次對話，只更新記憶的狀態（失敗原因、只整理一半），視窗裡的內容不動 */
+  const refreshState = async () => {
+    const fresh = await api('GET', `/api/characters/${charId}/chats/${chatId}`).catch(() => null);
+    if (!fresh) return;
+    for (const k of ['memory_error', 'memory_partial', 'memory_stale']) {
+      for (const dst of [chat, state.chatId === chatId ? state.chat : null]) if (dst) { if (k in fresh) dst[k] = fresh[k]; else delete dst[k]; }
+    }
+    paintAlert(); if (state.chatId === chatId) renderMemBadge();
+  };
   // 記憶庫：視窗裡編輯的是一份副本，按「儲存」才送出
   let arc = structuredClone(chat.memory_archive || []);
   const arcDirty = () => JSON.stringify(arc) !== JSON.stringify(chat.memory_archive || []);
@@ -672,7 +727,7 @@ async function openMemory() {
     if (r.messages) chat.messages = r.messages;
     ta.value = r.memory || '';
     arc = structuredClone(r.memory_archive || []); arcEd.render();
-    updInfo(chat); syncPrev();
+    updInfo(chat); syncPrev(); paintAlert();
     if (state.chatId === chatId && state.chat) { syncMemory(state.chat, r); renderHead(); }
   };
   const put = patch => api('PUT', `/api/characters/${charId}/chats/${chatId}`, patch);
@@ -693,11 +748,13 @@ async function openMemory() {
     // 要整理的量很大（會呼叫很多次 API）：先說明費用，讓你選全部整理或只整理近期
     const plan = await api('GET', `/api/characters/${charId}/chats/${chatId}/memory-plan${full ? '?full=1' : ''}`).catch(() => null);
     let from = null;
+    // 全部重新整理會用 AI 的結果取代記憶：記憶內容框裡還沒儲存的修改會被丟掉，先講清楚
+    const lose = full && ta.value !== (chat.memory || '') ? '\n\n注意：記憶內容框裡還沒儲存的修改會被捨棄（重新整理是從對話重寫，不會用到它）。' : '';
     if (plan?.ask) {
-      const mode = await askMemoryRange(plan, full);
+      const mode = await askMemoryRange(plan, full, lose);
       if (!mode) return;
       if (mode === 'recent') from = plan.recent.from;
-    } else if (full && !await askConfirm('要讓 AI 從第一則訊息開始，重新整理整段對話的記憶嗎？\n目前的記憶會被取代（會留一版，可以按「換回上一版」找回來）；記憶庫裡 AI 自動寫的條目也會重建，你新增或改過的條目會保留。對話很長時會分段處理，需要一些時間。')) return;
+    } else if (full && !await askConfirm('要讓 AI 從第一則訊息開始，重新整理整段對話的記憶嗎？\n目前的記憶會被取代（會留一版，可以按「換回上一版」找回來）；記憶庫裡 AI 自動寫的條目也會重建，你新增或改過的條目會保留。對話很長時會分段處理，需要一些時間。' + lose)) return;
     if (busy) return; // 問的期間按了別的按鈕
     busy = true; const old = [...b.childNodes];
     b.replaceChildren(icon('loader-circle', 'spin'), '整理中…'); b.disabled = true;
@@ -709,7 +766,7 @@ async function openMemory() {
       if (Object.keys(patch).length) take(await put(patch));
       take(await api('POST', `/api/characters/${charId}/chats/${chatId}/memory`, { full, ...(from != null ? { from } : {}) }));
       toast('記憶已更新');
-    } catch (err) { fail(err); }
+    } catch (err) { fail(err); refreshState(); } // 失敗原因、只整理一半的狀態記在對話裡：顯示在視窗上方
     finally { busy = false; b.replaceChildren(...old); b.disabled = false; }
   } }, label);
 
@@ -732,7 +789,7 @@ async function openMemory() {
     h('label', {}, h('span', {}, '記憶內容（可直接編輯；每次都會送給 AI）'), ta, tok),
     h('p', { class: 'muted small-note' }, '提示：「AI 整理新訊息」只會整理還沒整理過的訊息並合併進現有記憶；刪除或改寫了舊訊息時，可以用「全部重新整理」。全部重新整理或手動儲存時會留下上一版，可以按「換回上一版」找回來。'));
   const tabs = tabsUI([['核心記憶', corePane], ['記憶庫', arcEd.el]]);
-  openModal(`記憶：${chat.title}`, h('div', {}, tabs.bar, ...tabs.panes), [
+  openModal(`記憶：${chat.title}`, h('div', {}, alertBox, tabs.bar, ...tabs.panes), [
     h('div', { class: 'left' }, aiBtn(ic('bot', 'AI 整理新訊息'), false), aiBtn(ic('list-restart', '全部重新整理'), true), prevBtn),
     h('button', { 'data-close': true }, '取消'),
     h('button', { class: 'primary', onclick: async () => {
@@ -747,13 +804,13 @@ async function openMemory() {
  * 記憶視窗：要整理的訊息很多時，先說明呼叫次數與 tokens，問要怎麼整理。
  * 回傳 'all'、'recent'，或 null（取消：按 Esc、點外面也是）
  */
-function askMemoryRange(plan, full) {
+function askMemoryRange(plan, full, extra = '') {
   const { all, recent } = plan;
   const cost = x => `約 ${x.chunks} 次呼叫、輸入約 ${fmtWan(x.tokens)} tokens`;
   const lines = [
     full ? '要從頭重新整理這段對話的記憶嗎？' : '還沒整理的訊息很多，要怎麼整理？',
     `要整理 ${all.messages} 則訊息，${cost(all)}。整理要呼叫 API，會花費用和時間。`
-      + (full ? '\n目前的記憶會被取代（會留一版，可以按「換回上一版」找回來）；記憶庫裡 AI 自動寫的條目會重建，你新增或改過的條目會保留。' : ''),
+      + (full ? '\n目前的記憶會被取代（會留一版，可以按「換回上一版」找回來）；記憶庫裡 AI 自動寫的條目會重建，你新增或改過的條目會保留。' : '') + extra,
     '',
     `・全部整理：整理這 ${all.messages} 則。`,
     recent ? `・只整理近期：只整理最近的 ${recent.messages} 則，${cost(recent)}。更早的 ${all.messages - recent.messages} 則不會進${full ? '新的' : ''}記憶。` : null,
@@ -894,7 +951,7 @@ $('#btnOpenSide').onclick = () => $('#sidebar').classList.add('open');
 $('#btnCloseSide').onclick = () => $('#sidebar').classList.remove('open');
 
 // ===================== 狀態欄面板 =====================
-// 對話頁右側：圖片 → 角色狀態 → 使用者狀態（使用者狀態一律貼齊底部）。設計稿：docs/狀態欄設計稿.md
+// 對話頁右側：圖片 → 角色狀態 → 使用者狀態（使用者狀態一律貼齊底部）
 // 寬螢幕（≥1100px）佔一欄、把訊息區往左推，開關記在這台裝置（localStorage）；
 // 比較窄時（手機，或左邊有對話清單、訊息區會被擠得太窄的中等寬度視窗）從右邊滑出蓋在訊息區上，每次進對話預設關閉。
 // 界線和 style.css 的「狀態欄蓋在訊息區上」那段 @media 相同
@@ -1126,7 +1183,7 @@ function renderStatusPanel() {
   const ch = state.char;
   $('#btnStatusPanel').hidden = !state.chat; // 沒有選對話時不顯示開關
   if (!ch || !state.chat) return;
-  // 圖片的順序（設計稿第七節）：目前狀態的表情 → 預設表情 → 封面 → 頭像 → 名字的首字。
+  // 圖片的順序：目前狀態的表情 → 預設表情 → 封面 → 頭像 → 名字的首字。
   // 網址帶版本（表情圖的修改時間、img_ver），換圖後不會讀到快取；網址沒變就不重畫，避免更新標題、記憶時圖片閃一下
   // 大世界：圖片與「角色的狀態」顯示選到的那位角色（頭像列切換），玩家的狀態只有一份
   const pick = ch.is_world ? worldPanelPick(ch) : null;
@@ -1241,7 +1298,7 @@ async function saveChat(extra = {}) {
     // 不帶名稱：改名另外存（renameChat），免得把別的視窗改好的名稱蓋回舊的。
     // base_ver：這個畫面讀到的訊息版本；另一個視窗改過訊息（例如剛產生新訊息）時伺服器會拒絕，不會把它蓋掉
     const r = await api('PUT', `/api/characters/${charId}/chats/${chatId}`, { messages: state.chat.messages, base_ver: state.chat.msg_ver, ...extra });
-    if (state.chatId === chatId && state.chat) for (const k of ['memory', 'memory_archive', 'memory_prev', 'memory_upto', 'memory_cut', 'present', 'msg_ver', 'deleted']) { if (k in r) state.chat[k] = r[k]; else delete state.chat[k]; }
+    if (state.chatId === chatId && state.chat) for (const k of [...MEM_FIELDS, 'present', 'msg_ver', 'deleted']) { if (k in r) state.chat[k] = r[k]; else delete state.chat[k]; }
     return r; // 成功時回傳伺服器的回應（memory_updating：背景正在重新整理記憶）
   } catch (e) {
     fail(e);
@@ -1453,6 +1510,7 @@ function setEdited(m, text) {
  */
 function memoryNoteForEdit(r) {
   if (!r?.memory_stale) return;
+  renderMemBadge(); // 頁首顯示「記憶待更新」
   toast(r.memory_later
     ? '這則已經整理進記憶，記憶裡暫時還是原本的內容。下次送出、產生新的回應後，會自動重新整理記憶。'
     : '這則已經整理進記憶，記憶裡還是原本的內容。需要時可以在「對話設定 → 記憶」按「全部重新整理」。', false, 8000);
@@ -1535,8 +1593,11 @@ function deletedAt(i, atEnd = false) {
  */
 function memoryNoteForDelete(r, charId, chatId) {
   if (r.memory_updating) {
-    watchMemory(charId, chatId, '刪掉的訊息已經整理進記憶，正在背景重新整理記憶…');
+    watchMemory(charId, chatId);
     toast('刪掉的訊息已經整理進記憶，正在背景重新整理記憶。原本的記憶留成「上一版」，需要時可以在「對話設定 → 記憶」換回來。', false, 8000);
+  } else if (r.memory_ask) {
+    renderMemBadge();
+    toast('刪掉的訊息已經整理進記憶。這段對話很長，從頭重新整理要呼叫很多次 API，所以沒有自動進行；需要時點頁首的「記憶待更新」，看過估算再決定。', false, 10000);
   } else if (r.memory_cleared) toast('整理進記憶的訊息都刪掉了，記憶已清空（原本的留成「上一版」）。', false, 7000);
   else if (r.in_memory) toast('刪除的訊息已經整理進記憶，記憶裡可能還留著那段劇情（目前關閉了自動整理）。需要時可以在「對話設定 → 記憶」按「全部重新整理」。', false, 9000);
 }
@@ -1572,8 +1633,11 @@ async function restoreDeleted(id) {
     else if (mode === 'drop') toast(`已還原。還原前的完整對話留了一份在垃圾桶，${trashDaysText()}`, false, 7000);
     else toast('已還原刪除的訊息');
     if (r.memory_updating) {
-      watchMemory(charId, chatId, '正在背景重新整理記憶…');
+      watchMemory(charId, chatId);
       toast('記憶裡沒有還原的訊息（或拿掉了整理過的新訊息），正在背景重新整理記憶。', false, 7000);
+    } else if (r.memory_ask) {
+      renderMemBadge();
+      toast('記憶裡沒有還原的訊息（或拿掉了整理過的新訊息）。這段對話很長，從頭重新整理要呼叫很多次 API，所以沒有自動進行；需要時點頁首的「記憶待更新」。', false, 10000);
     } else if (r.gap) toast('還原的訊息不在目前的記憶裡（刪除之後記憶重新整理過）。需要時可以在「對話設定 → 記憶」按「全部重新整理」。', false, 9000);
   };
   if (!later) return run();
@@ -1862,6 +1926,7 @@ async function runStream(open, { prefix = '', resume = false, restore = '' }) {
           if (here()) { state.chat = await mergeChat(ev.chat, charId, chatId); renderSpeakerBar(); showUsage(); } // 在場角色可能變了
           if (ev.notice && here()) toast(ev.notice, !text.trim(), 12000);
           if (ev.memory_updating) watchMemory(charId, chatId);
+          else if (here()) renderMemBadge(); // 記憶待更新／失敗的狀態可能變了
         } else if (ev.type === 'error') {
           if (here()) state.chat = await mergeChat(ev.chat, charId, chatId);
           throw new Error(ev.error);

@@ -281,8 +281,15 @@ function renameScan(ownerKey, chat, from, to) {
 /** 套用：開場白依模板換；edits = [{ i, at }]（i = -1 是記憶、i = -2 是記憶庫的條目，另外帶 a、f）只換這些位置（位置上的字確實是舊名字才換） */
 function applyRename(ownerKey, chat, { from, to, edits = [] }) {
   if (!from.trim() || !to.trim() || from === to) return;
+  // 編輯過的訊息另外留著「最初版」（m.edits[版本].other）：這則換了名字時，最初版也一起換（不然切回最初版名字又變回舊的）。
+  // 最初版不在畫面上、沒辦法逐處勾選，所以裡面的舊名字全部換掉
+  const renameEdits = m => {
+    if (!m?.edits || typeof m.edits !== 'object') return;
+    const e = m.edits[m.swipe_id || 0];
+    if (e && typeof e.other === 'string') e.other = e.other.split(from).join(to);
+  };
   const greet = greetingRenames(ownerKey, chat, from, to);
-  for (const [i, m] of Object.entries(greet)) chat.messages[i] = m;
+  for (const [i, m] of Object.entries(greet)) { renameEdits(m); chat.messages[i] = m; }
   const byTarget = new Map();
   for (const e of Array.isArray(edits) ? edits : []) {
     if (!Number.isInteger(e?.i) || !Number.isInteger(e?.at) || greet[e.i]) continue;
@@ -306,6 +313,7 @@ function applyRename(ownerKey, chat, { from, to, edits = [] }) {
     }
     const m = chat.messages[i]; if (!m) continue;
     m.content = rep(m.content, ats);
+    renameEdits(m);
     if (Array.isArray(m.swipes)) m.swipes[m.swipe_id || 0] = m.content; // 只改目前顯示的版本
   }
 }
@@ -631,6 +639,11 @@ async function handleGenerate(req, res) {
   const finalize = (target, prefix, text) => {
     delete target.gen_pending; // 生成結束（完成、停止或出錯）：不再是「生成到一半」
     target.content = prefix + text;
+    // 「繼續」接著寫的是畫面上這個版本：編輯前的「最初版」接不上新寫的部分，切回去會把接著寫的內容弄丟，所以拿掉這個版本的編輯紀錄
+    if (prefix && text && target.edits && typeof target.edits === 'object') {
+      delete target.edits[target.swipe_id || 0];
+      if (!Object.keys(target.edits).length) delete target.edits;
+    }
     if (target.swipes) target.swipes[target.swipe_id ?? 0] = target.content;
     target.time = Date.now();
     if (!target.content.trim() && !prefix) {
@@ -798,8 +811,10 @@ async function handleGenerate(req, res) {
     } else if (truncated) notice = `回應達到長度上限，可按「繼續」接著寫，或到${where}調高。`;
     if (turns) save(); // 輪流發言：最後一位說完之後的在場狀態（present_after）在這裡一起存
     // 編輯過已經整理進記憶的訊息：這次生成完成後才從頭重新整理（之後要壓縮時會等它整理完再接著做）
+    // 量很大（'ask'）時不會自動整理：照常檢查要不要壓縮（壓縮只整理還沒整理的部分）
     const resum = chat.memory_stale ? autoResummarize(char_id, chat_id, chat) : false;
-    const memory_updating = !!resum || maybeAutoCompress(char_id, chat_id, chat, owner);
+    // 'cleared'（記憶已清空）也回 true：畫面會重新讀一次記憶（這裡的 chat 還是清空前的）
+    const memory_updating = resum === true || resum === 'cleared' || maybeAutoCompress(char_id, chat_id, chat, owner);
     finish({ type: 'done', stop_reason: result.stop_reason, model: result.model, notice, chat: chatOut(), memory_updating });
   } catch (err) {
     // 中斷或錯誤：保留已經產生的部分
@@ -831,8 +846,9 @@ async function handleGenerate(req, res) {
 
 // ---------- 記憶（每段對話的劇情摘要＋重點） ----------
 // memory_stale：已經整理進記憶的訊息被編輯過，記憶裡還是舊的內容；下次生成完成後在背景從頭重新整理（見 autoResummarize）
-// memory_archive：記憶庫（一則一則的過去細節，對話提到關鍵字時才回想；見 lib/memory.js、docs/記憶庫設計稿.md）
-const MEMORY_KEYS = ['memory', 'memory_upto', 'memory_updated', 'memory_cut', 'memory_prev', 'memory_partial', 'memory_stale', 'memory_archive'];
+// memory_archive：記憶庫（一則一則的過去細節，對話提到關鍵字時才回想；見 lib/memory.js）
+// memory_error：上次整理記憶失敗的時間與原因（記憶狀態指示用；下次整理成功、手動編輯或換回上一版時拿掉）
+const MEMORY_KEYS = ['memory', 'memory_upto', 'memory_updated', 'memory_cut', 'memory_prev', 'memory_partial', 'memory_stale', 'memory_archive', 'memory_error'];
 // 對話設定（只對這段對話有效）：生成中也可以修改，生成存檔時以檔案裡的為準
 // 這段對話自己的生成參數（沒設定＝跟隨目前的模型設定）：上下文長度、創意發散度（Temperature）、回覆長度
 const CHAT_GEN_KEYS = ['context_tokens', 'temperature', 'max_tokens'];
@@ -866,8 +882,9 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
   const running = memJobs.get(key);
   if (running) {
     // 已經在整理：涵蓋得到這次要的範圍就直接用它的結果；否則（例如背景壓縮只整理到切點，你按了「全部重新整理」）等它做完再整理一次
-    if ((running.full || !full) && until <= running.until) return running.promise;
-    return running.promise.catch(() => {}).then(() => summarizeChat(charId, chatId, { full, until }));
+    // start（只整理近期）也要一起帶過去：漏掉的話，你選的「只整理近期」會變成全部整理
+    if ((running.full || !full) && until <= running.until && !start) return running.promise;
+    return running.promise.catch(() => {}).then(() => summarizeChat(charId, chatId, { full, until, start }));
   }
   const ac = new AbortController(); // 還原備份、刪除對話時中止，避免把舊記憶寫回去
   const run = (async () => {
@@ -954,6 +971,7 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
         if (upto < stop) chat.memory_partial = true; else { delete chat.memory_partial; delete chat.memory_stale; } // 從頭整理完：編輯過的內容也已經在記憶裡
       }
       chat.memory = memory; chat.memory_upto = upto; chat.memory_updated = Date.now();
+      delete chat.memory_error; // 整理成功：之前的失敗紀錄拿掉（記憶狀態指示不再顯示失敗）
       // 記憶庫：這一段的條目接在後面（到上限就不再新增）。全部重新整理時以重建中的那份為準（第一段就換掉舊的自動條目）
       const baseArc = rebuilt || chat.memory_archive || [];
       const add = entries.slice(0, Math.max(0, memlib.ARCHIVE_MAX - baseArc.length));
@@ -963,7 +981,18 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
       chat = store.saveChat(charId, chat);
     }
     return chat;
-  })().finally(() => memJobs.delete(key));
+  })().catch(e => {
+    // 失敗（中止、對話內容有變動的除外）：記在對話裡，畫面上的記憶狀態指示顯示「整理失敗」，
+    // 背景整理失敗時你才看得到（以前只印在伺服器記錄裡）。下次整理成功就拿掉
+    if (!ac.signal.aborted && e?.status !== 409) {
+      try {
+        const c = store.getChat(charId, chatId);
+        c.memory_error = { time: Date.now(), message: String(e?.message || e).slice(0, 500), full: !!full };
+        store.saveChat(charId, c, { touch: false });
+      } catch { /* 對話已經不在：不用記 */ }
+    }
+    throw e;
+  }).finally(() => memJobs.delete(key));
   memJobs.set(key, { promise: run, ac, full, until });
   return run;
 }
@@ -971,10 +1000,12 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
  * 已經整理進記憶的訊息被刪掉（或放回記憶裡沒有的訊息、或被編輯過）：記憶的文字不會自己跟著改，
  * 在背景從頭重新整理到原本的進度（整理前的記憶留成「上一版」，可以換回來）。
  * 刪除、還原時馬上整理；編輯只先記下 memory_stale，等下次生成完成才整理（改錯字時不用每改一次就整理一次）。
- * 記憶關閉、關閉自動整理、還沒有記憶時不整理。回傳 true＝開始整理、'cleared'＝整理過的訊息全刪了、記憶已清空、false＝沒動
+ * 記憶關閉、關閉自動整理、還沒有記憶時不整理。回傳 true＝開始整理、'cleared'＝整理過的訊息全刪了、記憶已清空、
+ * 'ask'＝要呼叫很多次 API，沒有自動整理（記成待重新整理，讓你決定）、false＝沒動
  */
 function autoResummarize(charId, chatId, chat) {
-  const s = resolveOwner(charId).settings;
+  const owner = resolveOwner(charId);
+  const s = owner.settings;
   if (!s.memory_enabled || !s.memory_auto || !chat.memory?.trim()) return false;
   const until = chat.memory_upto || 0;
   if (!until) {
@@ -986,6 +1017,15 @@ function autoResummarize(charId, chatId, chat) {
     store.saveChat(charId, c, { touch: false });
     return 'cleared';
   }
+  // 從頭整理要呼叫很多次 API（長對話、匯入的對話）：不在背景自動花這筆錢。
+  // 記成「記憶待重新整理」（memory_stale），畫面上的記憶狀態指示會提醒，由你在記憶視窗看過估算再決定
+  const c = store.getChat(charId, chatId);
+  applyChatSettings(owner, c); // 這段對話自己的上下文長度、回應長度
+  const plan = summarizePlan(owner, c, 0, Math.min(until, c.messages.length), '');
+  if (plan.all.chunks >= IMPORT_ASK_CHUNKS) {
+    if (!c.memory_stale) { c.memory_stale = true; store.saveChat(charId, c, { touch: false }); }
+    return 'ask';
+  }
   summarizeChat(charId, chatId, { full: true, until }).catch(e => console.warn('[memory]', e.message || e));
   return true;
 }
@@ -995,15 +1035,37 @@ function autoResummarize(charId, chatId, chat) {
  * call(settings, aux)：aux 是 { id, name }（主模型時是 null），回傳結果或丟出錯誤
  */
 async function withAux(task, main, call, signal) {
-  const aux = store.auxSettings(main, task);
+  const aux = auxFor(main, task);
   if (!aux) return call(main, null);
-  try { return await call(aux, aux._aux); } catch (e) {
+  try { const r = await call(aux, aux._aux); auxDown.delete(aux._aux.id); return r; } catch (e) {
     if (signal?.aborted || e?.name === 'AbortError' || e?.status === 409) throw e; // 中止、對話被改動：換模型也沒用
     const msg = `輔助模型「${aux._aux.name}」${String(e?.message || e)}`;
     if (!store.getSettings().aux_fallback) { if (e instanceof Error) e.message = msg; throw e; }
-    console.warn('[aux]', msg, '→ 改用主模型再試一次');
+    markAuxDown(aux, msg);
     return call(main, null);
   }
+}
+/**
+ * 輔助模型出錯、改用主模型之後：這段時間內直接用主模型，不再每次都先等輔助模型失敗
+ * （例如本機的 LM Studio 沒開時，大世界每一輪的導演規劃都要先連線失敗一次）。
+ * 改設定（儲存設定、切換或刪除模型設定檔、改金鑰）時清掉，馬上再試輔助模型
+ */
+const AUX_COOLDOWN_MS = 5 * 60 * 1000;
+const auxDown = new Map(); // 設定檔 id → 到什麼時候之前不用它
+function markAuxDown(aux, msg) {
+  auxDown.set(aux._aux.id, Date.now() + AUX_COOLDOWN_MS);
+  console.warn('[aux]', msg, `→ 改用主模型再試一次（之後 ${AUX_COOLDOWN_MS / 60000} 分鐘內直接用主模型）`);
+}
+/**
+ * 這項工作要用的輔助模型設定（沒有交給輔助模型、或剛失敗過還在等待時間內：null＝用主模型）。
+ * 出錯會改用主模型時，輔助模型不自己重試（自動重試要等 2、4… 秒，不如直接換主模型）
+ */
+function auxFor(main, task) {
+  const aux = store.auxSettings(main, task);
+  if (!aux) return null;
+  const fallback = !!store.getSettings().aux_fallback;
+  if (fallback && (auxDown.get(aux._aux.id) || 0) > Date.now()) return null;
+  return fallback ? { ...aux, retry_max: 0 } : aux;
 }
 /**
  * 整理記憶每段送出的對話量（tokens）：上下文長度扣掉回應、記憶與指令。
@@ -1011,7 +1073,7 @@ async function withAux(task, main, call, signal) {
  */
 function memoryChunkBudget(settings, memTokens, sysTokens) {
   const one = s => Math.max(1500, (s.context_tokens || 8000) - (s.max_tokens || 1024) - memTokens - sysTokens - 800);
-  const aux = store.auxSettings(settings, 'memory');
+  const aux = auxFor(settings, 'memory');
   if (!aux) return one(settings);
   return store.getSettings().aux_fallback ? Math.min(one(aux), one(settings)) : one(aux);
 }
@@ -1304,21 +1366,40 @@ route('POST', '/api/open-link', async (req, res) => {
   localOnly(req, '用預設瀏覽器開啟連結');
   const href = repoLink((await readJsonBody(req))?.url);
   if (!href) return send(res, 400, { error: '只能開啟 AI 酒館的 GitHub 頁面' });
-  if (process.env.TAVERN_NO_OPEN_LINK !== '1') {
-    const [cmd, args] = process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', href]]
-      : process.platform === 'darwin' ? ['open', [href]] : ['xdg-open', [href]];
-    await new Promise((ok, bad) => {
-      const c = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true });
-      c.once('error', bad); c.once('spawn', () => { c.unref(); ok(); });
-    });
-  }
+  await openWithSystem(process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', href]] : [null, [href]]);
   send(res, 200, { ok: true, url: href });
+});
+/**
+ * 用系統的程式開啟（網址：預設瀏覽器；資料夾：檔案總管）。cmd 是 null 時用各平台的預設（macOS open、Linux xdg-open）。
+ * hide：不顯示啟動它的那個程式的視窗。開網址的 rundll32 只是轉交給瀏覽器，可以藏起來；
+ * 檔案總管（explorer）會照這個設定把資料夾視窗也藏起來（開了但看不到），所以開資料夾時不能用。
+ * 回傳有沒有真的開（測試與預覽設 TAVERN_NO_OPEN_LINK=1：不真的開，回傳 false）
+ */
+async function openWithSystem([cmd, args], { hide = true } = {}) {
+  if (process.env.TAVERN_NO_OPEN_LINK === '1') return false;
+  if (!cmd) cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  await new Promise((ok, bad) => {
+    const c = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: hide });
+    c.once('error', bad); c.once('spawn', () => { c.unref(); ok(); });
+  });
+  return true;
+}
+// 用檔案總管開啟玩家資料夾（userdata：角色卡、對話、設定與金鑰；更新版本時整個複製到新的資料夾）。
+// 只開這一個固定的資料夾，而且只有執行酒館的這台電腦可以用（區網的其他裝置開了也是開在這台電腦上）
+route('POST', '/api/open-data-folder', async (req, res) => {
+  localOnly(req, '開啟資料夾');
+  const dir = store.DATA_DIR;
+  fs.mkdirSync(dir, { recursive: true });
+  // hide: false：檔案總管的視窗要看得到（藏起來的話資料夾開了也看不到，只剩「已開啟」的提示）
+  const opened = await openWithSystem(process.platform === 'win32' ? ['explorer', [dir]] : [null, [dir]], { hide: false });
+  send(res, 200, { ok: true, path: dir, opened }); // opened = false：預覽、測試時沒有真的開
 });
 // corrupt：損毀、讀不懂的設定檔（這時設定與金鑰會以預設值顯示，畫面上提示從備份還原）
 // 讀不懂、從對話清單略過的對話檔（啟動時提示一次）
 route('GET', '/api/broken-chats', (req, res) => send(res, 200, { files: store.brokenChatFiles() }));
 // languages：各對話語言的預設提醒文字（設定頁選語言時帶進輸入框）
-route('GET', '/api/settings', (req, res) => send(res, 200,{ settings: withAvatar(store.getSettings()), keys: store.keyStatus(), version: APP_VERSION, corrupt: store.corruptFiles(), languages: LANGUAGES }));
+// local：這個請求是不是從執行酒館的這台電腦發出的（區網的其他裝置不顯示「開啟資料夾」這類只能在這台電腦做的按鈕）
+route('GET', '/api/settings', (req, res) => send(res, 200, { settings: withAvatar(store.getSettings()), keys: store.keyStatus(), version: APP_VERSION, corrupt: store.corruptFiles(), languages: LANGUAGES, local: isLoopback(req) }));
 route('PUT', '/api/settings', async (req, res) => {
   // 使用者設定檔（清單與使用中的是哪一個）只能透過 /api/personas 修改，一定有一個在使用中
   // 模型設定檔（清單與使用中的是哪一個）只能透過 /api/profiles 修改：一定有一個在使用中，不能從這裡改成「不使用」
@@ -1329,6 +1410,7 @@ route('PUT', '/api/settings', async (req, res) => {
   if ('reply_language' in patch && patch.reply_language !== 'custom' && !Object.hasOwn(LANGUAGES, patch.reply_language)) throw Object.assign(new Error('未知的對話語言'), { status: 400 });
   if ('language_custom' in patch && (typeof patch.language_custom !== 'string' || patch.language_custom.length > 4000)) throw Object.assign(new Error('自訂的語言提醒要是文字，最多 4000 字'), { status: 400 });
   const saved = store.saveSettings(patch);
+  auxDown.clear(); // 改過設定：輔助模型馬上再試（見 markAuxDown）
   if ('trash_days' in patch) { try { store.purgeTrash(); } catch { /* 下次再清 */ } } // 保留天數縮短：馬上清掉過期的
   send(res, 200, { settings: withAvatar(saved) });
 });
@@ -1378,6 +1460,7 @@ route('PUT', '/api/keys', async (req, res) => {
   if (!isLoopback(req)) return send(res, 403, { error: '只有執行酒館的這台電腦可以修改 API 金鑰' });
   const { provider, api_key } = await readJsonBody(req);
   store.setApiKey(provider, api_key);
+  auxDown.clear();
   send(res, 200, { keys: store.keyStatus() });
 });
 // 設定頁按「顯示」時才讀取已儲存的金鑰，讓使用者檢查有沒有打錯（只回傳存在 config.json 的；環境變數提供的不回傳）。
@@ -1471,6 +1554,8 @@ route('DELETE', '/api/trash/:kind/:name', (req, res, p) => { localOnly(req, '永
 route('DELETE', '/api/trash', (req, res) => { localOnly(req, '清空垃圾桶'); send(res, 200, { removed: store.emptyTrash(), ...store.listTrash() }); });
 route('GET', '/api/backups',(req, res) => send(res, 200, { keep: store.getSettings().backup_keep, ...backup.backupStatus() }));
 route('POST', '/api/backups', async (req, res) => {
+  // 手動備份不會被輪替刪掉：區網的其他裝置不能建立（一直按會把硬碟塞滿，又只有這台電腦能刪）
+  localOnly(req, '建立手動備份');
   // 手動備份：不參與自動輪替，也不會刪掉其他備份（自動備份關閉時也一樣）；不需要時在清單裡自己刪
   // 非同步：資料多的時候，備份期間其他對話照常生成、畫面照常回應
   const name = await backup.createBackupAsync({ force: true, kind: 'manual' });
@@ -1545,16 +1630,24 @@ route('POST', '/api/profiles', async (req, res) => {
   if (typeof key === 'string' && key.trim() && !isLoopback(req)) return send(res, 403, { error: '只有執行酒館的這台電腦可以修改 API 金鑰' });
   if (clean && 'provider' in clean && !['openai', 'gemini', 'anthropic'].includes(clean.provider)) throw Object.assign(new Error('未知的供應商'), { status: 400 });
   const p = store.createProfile(name, { fields: clean, key: typeof key === 'string' ? key.trim() : undefined });
+  auxDown.clear();
   send(res, 200, { id: p.id, ...store.listProfiles() });
 });
+// 改名、刪除模型設定檔：區網的其他裝置不能做（刪除會連設定檔存的金鑰一起刪掉，救不回來）
 route('PUT', '/api/profiles/:id', async (req, res, p) => {
+  localOnly(req, '修改模型設定檔的名稱');
   const { name } = await readJsonBody(req);
   store.renameProfile(p.id, name);
   send(res, 200, store.listProfiles());
 });
-route('DELETE', '/api/profiles/:id', (req, res, p) => { store.deleteProfile(p.id); send(res, 200, store.listProfiles()); });
+route('DELETE', '/api/profiles/:id', (req, res, p) => {
+  localOnly(req, '刪除模型設定檔');
+  store.deleteProfile(p.id); auxDown.clear();
+  send(res, 200, store.listProfiles());
+});
 route('POST', '/api/profiles/:id/apply', (req, res, p) => {
   const settings = store.applyProfile(p.id);
+  auxDown.clear();
   send(res, 200, { settings: withAvatar(settings), keys: store.keyStatus(), ...store.listProfiles() });
 });
 
@@ -1676,7 +1769,7 @@ for (const [kind, getter] of [['avatar', store.getAvatarPath], ['cover', store.g
     sendFile(res, f);
   });
 }
-// ---------- 表情圖（狀態欄的圖片）：角色資料夾的 expressions/。設計稿 4.4、6.3 節 ----------
+// ---------- 表情圖（狀態欄的圖片）：角色資料夾的 expressions/ ----------
 const charDirOf = id => {
   store.getCharacter(id); // 找不到角色時回 404
   return store.getCharDir(id);
@@ -1964,8 +2057,13 @@ route('GET', '/api/characters/:id/chats/:chat', (req, res, p) => {
   if (!jobs.has(jobKey(p.id, p.chat)) && cleanInterrupted(chat)) {
     try { chat = store.saveChat(p.id, chat, { touch: false }); } catch (e) { console.warn('[對話] 清掉中斷留下的空白回覆時存檔失敗：', e.message || e); }
   }
-  send(res, 200, withVer(chat));
+  // memory_updating：背景正在整理記憶（打開對話時畫面的記憶狀態指示就顯示「整理中」）
+  send(res, 200, { ...withVer(chat), memory_updating: memoryBusy(p.id, p.chat) });
 });
+/** 這段對話是不是正在背景整理記憶或壓縮 */
+const memoryBusy = (owner, chatId) => memJobs.has(jobKey(owner, chatId)) || compressJobs.has(jobKey(owner, chatId));
+// 記憶狀態指示輪詢用：只看記憶體裡的工作清單，不讀對話檔（長對話也不會每幾秒讀一次整個檔案）
+route('GET', '/api/characters/:id/chats/:chat/memory-status', (req, res, p) => send(res, 200, { updating: memoryBusy(p.id, p.chat) }));
 // 清空聊天用：角色卡／世界「目前」的開場白（改過或刪掉的開場白會重新帶入）；{{user}} 用這段對話自己的名字
 route('GET', '/api/characters/:id/chats/:chat/opening', (req, res, p, query) => {
   const owner = resolveOwner(p.id);
@@ -2013,7 +2111,7 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   if (Array.isArray(body.messages)) { for (const m of body.messages) delete m.gen_pending; chat.messages = body.messages; } // 標記只由生成流程管理
   // 清空聊天：「訊息已刪除」的框一起清掉；其他整份換掉訊息的情況，框的位置不能超過訊息數
   if (body.snapshot === 'clear') {
-    delete chat.deleted; delete chat.memory_stale;
+    delete chat.deleted; delete chat.memory_stale; delete chat.memory_error;
     // 清空聊天、保留記憶：記憶庫條目的來源訊息已經不在了，之後都可以回想
     if (!arcIn) for (const e of chat.memory_archive || []) e.from = e.to = null;
   } else if (Array.isArray(body.messages)) {
@@ -2030,6 +2128,7 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
     chat.memory = body.memory; chat.memory_updated = Date.now();
     delete chat.memory_partial; // 手動寫的記憶不是整理到一半的半成品
     delete chat.memory_stale; // 手動改過記憶：以你寫的為準，不再自動重新整理
+    delete chat.memory_error;
   }
   if (arcChanged) {
     if (arcIn.length) chat.memory_archive = arcIn; else delete chat.memory_archive;
@@ -2050,7 +2149,7 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
       if (!chat.memory_archive.length) delete chat.memory_archive;
     }
     chat.memory_updated = Date.now();
-    delete chat.memory_partial;
+    delete chat.memory_partial; delete chat.memory_error;
   }
   if (Number.isInteger(body.memory_upto)) chat.memory_upto = Math.max(0, body.memory_upto);
   if (Number.isInteger(body.memory_cut)) chat.memory_cut = Math.max(0, body.memory_cut); // 清空聊天、分支時重設壓縮的切點
@@ -2110,7 +2209,9 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   // 整份換掉訊息時拿掉了已經整理進記憶的訊息（例如從較舊的回應重新生成、刪掉之後的訊息）：背景重新整理記憶。
   // 清空聊天時選了「保留記憶」就照使用者的意思不動
   const re = Array.isArray(body.messages) && body.snapshot !== 'clear' && (chat.memory_upto || 0) < oldUpto ? autoResummarize(p.id, p.chat, saved) : false;
-  send(res, 200, { ...withVer(re === 'cleared' ? store.getChat(p.id, p.chat) : saved), ...(re === true ? { memory_updating: true } : {}) });
+  // 'cleared'、'ask' 改過檔案裡的記憶欄位：回傳重新讀的；memory_ask＝量很大，沒有自動整理（記成待重新整理）
+  send(res, 200, { ...withVer(re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved),
+    ...(re === true ? { memory_updating: true } : {}), ...(re === 'ask' ? { memory_ask: true } : {}) });
 });
 /**
  * 只改一則訊息（編輯內容、切換版本）：body = { message: 這則的完整內容, base_ver }。
@@ -2176,7 +2277,8 @@ route('POST', '/api/characters/:id/chats/:chat/messages/:index/delete', async (r
   const saved = store.saveChat(p.id, chat);
   // 刪掉的訊息已經整理進記憶：記憶的文字不會自己改掉，背景從頭重新整理
   const re = mem > 0 && chat.memory?.trim() ? autoResummarize(p.id, p.chat, saved) : false;
-  send(res, 200, { chat: withVer(re === 'cleared' ? store.getChat(p.id, p.chat) : saved), in_memory: mem > 0 && !!chat.memory?.trim(), memory_updating: re === true, memory_cleared: re === 'cleared' });
+  send(res, 200, { chat: withVer(re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved), in_memory: mem > 0 && !!chat.memory?.trim(),
+    memory_updating: re === true, memory_cleared: re === 'cleared', memory_ask: re === 'ask' });
 });
 /**
  * 還原刪除的訊息：放回框的位置。刪除之後又有新訊息時要指定 mode：
@@ -2209,7 +2311,8 @@ route('POST', '/api/characters/:id/chats/:chat/deleted/:did/restore', async (req
   const saved = store.saveChat(p.id, chat);
   // 放回的訊息不在記憶裡（刪除後記憶重新整理過）、或拿掉了整理過的新訊息：背景重新整理記憶
   const re = gap || dropMem ? autoResummarize(p.id, p.chat, saved) : false;
-  send(res, 200, { chat: withVer(re === 'cleared' ? store.getChat(p.id, p.chat) : saved), branch, gap: gap && re !== true, memory_updating: re === true });
+  send(res, 200, { chat: withVer(re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved), branch, gap: gap && re !== true && re !== 'ask',
+    memory_updating: re === true, memory_ask: re === 'ask' });
 });
 // 關掉「訊息已刪除」的框（刪掉的訊息就不留了）。不算對話有變動：對話清單的順序不變
 route('DELETE', '/api/characters/:id/chats/:chat/deleted/:did', (req, res, p) => {
@@ -2366,7 +2469,7 @@ route('POST', '/api/bigworlds/organize-rules', async (req, res) => {
   }
   const messages = organize.buildMessages(body.world_prompt, members, { main: settings.main_prompt, world: settings.world_prompt });
   // 交給輔助模型時先用它；輔助模型還沒設定好（沒有金鑰、沒選模型）而且有開「改用主模型再試」時，直接用主模型
-  const aux = store.auxSettings(settings, 'organize');
+  const aux = auxFor(settings, 'organize'); // 剛失敗過（等待時間內）：直接用主模型
   const auxProblem = aux ? apiProblem(aux) : '';
   const first = aux && !auxProblem ? aux : settings;
   const modelOf = s => (s[s.provider] || {}).model || '';
@@ -2390,11 +2493,11 @@ route('POST', '/api/bigworlds/organize-rules', async (req, res) => {
       messages, onText: t => { out += t; }, onReasoning: t => { reasoning += t; } });
   };
   try {
-    try { r = await call(first); } catch (err) {
+    try { r = await call(first); if (first === aux) auxDown.delete(aux._aux.id); } catch (err) {
       // 輔助模型出錯：有開「改用主模型再試」（而且主模型設定好了）就換主模型；沒開就在錯誤加上輔助模型的名字
       if (first !== aux || ac.signal.aborted) throw err;
       if (!settings.aux_fallback || apiProblem(settings)) { err.message = `輔助模型「${aux._aux.name}」${err.message || ''}`; throw err; }
-      console.warn('[aux]', `輔助模型「${aux._aux.name}」${err.message || err}`, '→ 改用主模型再試一次');
+      markAuxDown(aux, `輔助模型「${aux._aux.name}」${err.message || err}`);
       info.model = modelOf(settings); info.provider = settings.provider; info.aux = '';
       r = await call(settings);
     }

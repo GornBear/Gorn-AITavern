@@ -781,7 +781,8 @@ function importChatFile(ownerKey, { into = null } = {}) {
       const m = mem ? await api('POST', `/api/characters/${ownerKey}/chats/${r.id}/import-memory`, { mode: mem }).catch(e => { fail(e); return null; }) : null;
       const hash = `#/chat/${ownerKey}/${r.id}`;
       if (location.hash === hash) await route(); else go(hash); // 帶入目前這段：重新讀取
-      if (m?.memory_updating) setTimeout(() => watchMemory(ownerKey, r.id, '正在背景把匯入的舊對話整理進記憶…'), 800);
+      // 背景整理（m.memory_updating）：打開對話時伺服器會說還在整理，記憶狀態指示顯示「整理中」（見 enterChat）
+      if (m?.memory_updating) setTimeout(() => watchMemory(ownerKey, r.id), 800); // 換頁比較慢時也接得上
     } catch (e) { fail(e); }
   };
   input.click();
@@ -932,8 +933,10 @@ function openUpdatePopup(u) {
     h('div', { class: 'crop-box ask-box update-popup', role: 'alertdialog' },
       h('h3', {}, `有新版本：v${u.latest}`),
       h('p', { class: 'ask-note' }, `目前使用的是 v${u.current}。`),
-      u.notes ? h('details', { class: 'update-notes', open: true }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body' }, u.notes)) : null,
+      // 更新內容是 GitHub Release 的 Markdown：用對話的排版顯示（同一套安全過濾，外部圖片照樣要點一下才載入）
+      u.notes ? h('details', { class: 'update-notes', open: true }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body mtext', html: formatText(u.notes) })) : null,
       h('p', { class: 'ask-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
+      dataFolderBtn(),
       h('p', { class: 'ask-note' }, '這個視窗只會出現一次；之後可以到「設定 → 關於」查看（有新版本時會有小紅點）。'),
       h('div', { class: 'ask-btns' }, h('button', { type: 'button', onclick: close }, '稍後再說'), dl)));
   document.addEventListener('keydown', onKey, true);
@@ -941,6 +944,17 @@ function openUpdatePopup(u) {
   dl.focus();
 }
 const fmtCap = v => (v > 0 ? `${Math.round(v / 1000)}k tokens` : '不限');
+/** 用檔案總管開啟玩家資料夾（userdata）：更新版本、搬到別台電腦時要整個複製它 */
+async function openDataFolder() {
+  try {
+    const r = await api('POST', '/api/open-data-folder');
+    toast(r.opened === false ? `預覽／測試模式不會真的開啟資料夾：${r.path}` : `已用檔案總管開啟：${r.path}`, false, 5000);
+  } catch (e) { fail(e); }
+}
+/** 「開啟 userdata 資料夾」按鈕：只在執行酒館的這台電腦顯示（區網的其他裝置按了也是開在那台電腦上） */
+const dataFolderBtn = (label = '開啟 userdata 資料夾') => (state.local
+  ? h('div', { class: 'prof-row' }, h('button', { type: 'button', title: '用檔案總管開啟玩家資料夾：角色卡、對話、設定、備份與金鑰都在裡面', onclick: openDataFolder }, ic('folder-open', label)))
+  : null);
 
 // ===================== 外觀（動畫、背景、主題色、字級） =====================
 const APPEARANCE_DEFAULT = { motion: 'on', background: 'stars', bg_dim: 0.55, accent: '', font_size: 15 };

@@ -241,7 +241,7 @@ function rawReq(method, url, headers = {}, body) {
   ok(!r.data.messages[0].content.includes('[長期記憶'), '關閉記憶後不放進提示詞');
   await j('PUT', '/api/settings', { memory_enabled: true });
 
-  // ===== 記憶庫（docs/記憶庫設計稿.md） =====
+  // ===== 記憶庫 =====
   {
     const mem = require(path.join(PROJ, 'lib/memory.js'));
     const { buildPrompt, estimateTokens } = require(path.join(PROJ, 'lib/prompt.js'));
@@ -3639,6 +3639,24 @@ function rawReq(method, url, headers = {}, body) {
     cs = callsSince(n0);
     ok(mr.status === 200 && mr.data.memory_upto === 6 && cs.length === 2 && cs[0].model === 'down' && cs[0].url.startsWith('/aux/') && isMain(cs[1]),
       '輔助模型出錯：改用主模型再整理一次', JSON.stringify({ s: mr.status, cs: cs.map(c => [c.url, c.model]) }));
+    // 剛失敗過：等待時間內直接用主模型（不再每次先等輔助模型失敗一次）
+    await j('PUT', murl, { messages: mk('b2'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && cs.length === 1 && isMain(cs[0]), '輔助模型剛失敗過：之後幾分鐘直接用主模型，不再每次先等它失敗', JSON.stringify(cs.map(c => [c.url, c.model])));
+    // 會改用主模型時，輔助模型不自己重試（設定檔的自動重試是 2 次也一樣，不用多等 2、4 秒）；改設定會清掉等待時間
+    const down2 = await mkProf('會壞2', { retry_max: 2, provider: 'openai', openai: { base_url: MOCK + '/aux/v1', model: 'down' } }, 'KEY_AUX');
+    await j('PUT', '/api/settings', { aux_profile: down2 });
+    await j('PUT', murl, { messages: mk('b3'), memory: '', memory_upto: 0 });
+    n0 = calls().length;
+    const tAux = Date.now();
+    mr = await j('POST', murl + '/memory', {});
+    cs = callsSince(n0);
+    ok(mr.status === 200 && cs.length === 2 && cs[0].model === 'down' && isMain(cs[1]) && Date.now() - tAux < 1800,
+      '輔助模型出錯會改用主模型時不自己重試；改了設定馬上再試輔助模型', JSON.stringify({ ms: Date.now() - tAux, cs: cs.map(c => [c.url, c.model]) }));
+    await j('PUT', '/api/settings', { aux_profile: downId });
+    await j('DELETE', `/api/profiles/${down2}`);
     // 關閉「改用主模型」：直接回報錯誤，錯誤訊息寫出是哪個輔助模型
     await j('PUT', '/api/settings', { aux_fallback: false });
     await j('PUT', murl, { messages: mk('c'), memory: '', memory_upto: 0 });
@@ -3697,6 +3715,89 @@ function rawReq(method, url, headers = {}, body) {
     const profFields = src => /const PROFILE_FIELDS = \[([^\]]*)\]/.exec(src)[1];
     ok(/aux_profile: f\.aux_profile\.value/.test(sj) && !/aux_/.test(profFields(sj)) && !/aux_/.test(profFields(fs.readFileSync(path.join(PROJ, 'lib/storage.js'), 'utf8'))),
       '設定頁：輔助模型存成全域設定（不在模型設定檔的欄位裡）');
+  }
+
+  // ===== 記憶狀態：自動從頭整理量很大時不自動進行、失敗紀錄、只整理近期的起點、最初版跟著換名字 =====
+  {
+    const callsFile = path.join(LOGDIR, 'calls.log');
+    const nCalls = () => (fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).length : 0);
+    const before = (await j('GET', '/api/settings')).data.settings;
+    await j('PUT', '/api/settings', { provider: 'openai', openai: { base_url: MOCK + '/v1', model: 'mock-a' }, memory_enabled: true, memory_auto: true, aux_profile: '' });
+    const ch = (await j('POST', '/api/characters', { data: { name: '記憶狀態', first_mes: '開場' } })).data;
+    const newChat = async () => { const c = (await j('POST', `/api/characters/${ch.id}/chats`, {})).data; return `/api/characters/${ch.id}/chats/${c.id}`; };
+    const long = Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `長訊息${i}：` + '劇情'.repeat(150), time: 9000 + i }));
+
+    // 很長的對話（上下文又小，從頭整理要分很多段）：刪掉整理過的訊息時不自動花錢從頭整理，記成「待更新」
+    const url = await newChat();
+    await j('PUT', url, { messages: long, memory: '舊的記憶', memory_upto: 40, context_tokens: 2000, max_tokens: 200 });
+    let n0 = nCalls();
+    let r = await j('POST', `${url}/messages/3/delete`, {});
+    let cur = (await j('GET', url)).data;
+    ok(r.status === 200 && r.data.memory_ask === true && !r.data.memory_updating && r.data.chat.memory_stale === true && cur.memory === '舊的記憶' && cur.memory_stale === true && nCalls() === n0,
+      '記憶：刪掉整理過的訊息、從頭整理要呼叫很多次時不自動進行，記成「待更新」', JSON.stringify({ s: r.status, ask: r.data.memory_ask, upd: r.data.memory_updating, calls: nCalls() - n0 }));
+    ok(cur.memory_updating === false && (await j('GET', `${url}/memory-status`)).data.updating === false, '記憶狀態：打開對話與輪詢都會說有沒有在背景整理');
+    // 一次刪好幾則：刪除前的完整對話留在垃圾桶，存成不縮排的格式
+    r = await j('POST', `${url}/messages/30/delete`, { all: true });
+    const tid = (r.data.chat.deleted || []).find(d => d.trash)?.trash;
+    const tdir = path.join(TD, 'trash', 'chats');
+    const tf = tid && fs.readdirSync(tdir).find(f => f.startsWith(tid) && f.endsWith('.json') && !f.endsWith('.trash.json'));
+    ok(tf && !fs.readFileSync(path.join(tdir, tf), 'utf8').includes('\n'), '垃圾桶裡的對話副本不縮排（和對話檔一樣，長對話省三成空間）', tf);
+
+    // 整理失敗：原因記在對話裡（記憶狀態指示顯示），下次成功就拿掉
+    const url2 = await newChat();
+    await j('PUT', url2, { messages: long.slice(0, 4), memory: '', memory_upto: 0 });
+    await j('PUT', '/api/settings', { openai: { model: 'down' }, retry_max: 0 });
+    r = await j('POST', url2 + '/memory', {});
+    cur = (await j('GET', url2)).data;
+    ok(r.status >= 400 && typeof cur.memory_error?.message === 'string' && cur.memory_error.message && cur.memory_error.time > 0 && cur.memory_upto === 0,
+      '記憶：整理失敗時把原因記在對話裡（記憶狀態指示用）', JSON.stringify(cur.memory_error));
+    await j('PUT', '/api/settings', { openai: { model: 'mock-a' }, retry_max: before.retry_max ?? 2 });
+    r = await j('POST', url2 + '/memory', {});
+    ok(r.status === 200 && r.data.memory_upto === 4 && !('memory_error' in r.data), '記憶：下次整理成功就拿掉失敗紀錄', JSON.stringify({ s: r.status, e: r.data.memory_error }));
+    const srv = fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8');
+    ok(/summarizeChat\(charId, chatId, \{ full, until, start \}\)/.test(srv), '記憶：只整理近期排在背景整理後面時，起點一起帶過去（不會變成全部整理）');
+
+    // 編輯過的訊息：換名字時「最初版」一起換；「繼續」接著寫之後拿掉最初版（接不上新寫的部分）
+    const url3 = await newChat();
+    await j('PUT', url3, { user_name: '舊名', messages: [{ role: 'user', content: '我是舊名', time: 1 },
+      { role: 'assistant', content: '舊名你好', swipes: ['舊名你好'], swipe_id: 0, time: 2, edits: { 0: { other: '舊名，歡迎' } } }] });
+    r = await j('PUT', url3, { user_name: '新名', rename_user: { from: '舊名', to: '新名', edits: [{ i: 1, at: 0 }] } });
+    const m1 = r.data.messages?.[1];
+    ok(m1?.content === '新名你好' && m1.edits?.[0]?.other === '新名，歡迎' && r.data.messages[0].content === '我是舊名', '換名字：編輯過的訊息的最初版也一起換', JSON.stringify(m1));
+    await gen({ char_id: ch.id, chat_id: url3.split('/').pop(), mode: 'continue' });
+    cur = (await j('GET', url3)).data;
+    ok(cur.messages[1].content.startsWith('新名你好') && cur.messages[1].content.length > 4 && !cur.messages[1].edits, '繼續接著寫之後：拿掉這個版本的最初版', JSON.stringify(cur.messages[1].edits));
+
+    // 記憶庫預留的空間：上下文小時最多上下文長度的 1/10
+    const P = require(path.join(PROJ, 'lib/prompt.js'));
+    const bigArc = Array.from({ length: 10 }, (_, i) => ({ id: 'z' + i, title: 'T' + i, keys: ['甲'], content: '內容'.repeat(200), from: 0, to: 1 }));
+    const arcSet = ctx => ({ memory_enabled: true, archive_enabled: true, archive_tokens: 1500, archive_scan: 4, context_tokens: ctx, max_tokens: 100 });
+    const small = P.buildPrompt({ card: { name: 'A' }, history: [{ role: 'user', content: '甲', idx: 5 }], settings: arcSet(8000), books: [], memory: 'm', archive: bigArc });
+    const large = P.buildPrompt({ card: { name: 'A' }, history: [{ role: 'user', content: '甲', idx: 5 }], settings: arcSet(64000), books: [], memory: 'm', archive: bigArc });
+    ok(small.info.archive_reserve === 800 && large.info.archive_reserve === 1500, '記憶庫：上下文小時最多預留上下文長度的 1/10', `${small.info.archive_reserve} / ${large.info.archive_reserve}`);
+
+    // 開啟 userdata 資料夾：開的是玩家資料夾（測試不真的開）；設定回傳是不是這台電腦
+    r = await j('POST', '/api/open-data-folder');
+    ok(r.status === 200 && path.resolve(r.data.path) === path.resolve(TD) && r.data.opened === false, '開啟 userdata 資料夾：開的是玩家資料夾（測試時回報沒有真的開）', JSON.stringify(r.data));
+    // 檔案總管不能用 windowsHide：它會把資料夾視窗也藏起來（開了但看不到，只剩「已開啟」的提示）
+    const odf = srv.slice(srv.indexOf("route('POST', '/api/open-data-folder',"), srv.indexOf('\nroute(', srv.indexOf("route('POST', '/api/open-data-folder',") + 1));
+    ok(/\['explorer', \[dir\]\][^\n]*\{ hide: false \}/.test(odf) && /windowsHide: hide/.test(srv), '開啟 userdata 資料夾：檔案總管的視窗不能藏起來');
+    // 設定 → 資料：按鈕在最上方（警告下面、資料備份與搬家上面）
+    ok(/const dataPane = h\('div', \{ class: 'form' \}, keyWarning\(\), dataFolderBtn\(\), backupBox/.test(fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8')),
+      '設定 → 資料：開啟 userdata 資料夾的按鈕在警告下面、資料備份與搬家上面');
+    ok((await j('GET', '/api/settings')).data.local === true, '設定：回傳是不是執行酒館的這台電腦（區網裝置不顯示開資料夾的按鈕）');
+    // 區網的其他裝置不能改名、刪除模型設定檔、建立手動備份、開資料夾
+    const guarded = ["route('PUT', '/api/profiles/:id',", "route('DELETE', '/api/profiles/:id',", "route('POST', '/api/backups',", "route('POST', '/api/open-data-folder',"]
+      .filter(x => { const at = srv.indexOf(x); return at >= 0 && /localOnly\(req,/.test(srv.slice(at, srv.indexOf('\nroute(', at + 1))); });
+    ok(guarded.length === 4, '區網：改名或刪除模型設定檔、建立手動備份、開啟資料夾只有這台電腦可以做', guarded.join(' | '));
+    // 畫面：記憶狀態指示與開資料夾的按鈕
+    const html = fs.readFileSync(path.join(PROJ, 'public/index.html'), 'utf8');
+    const cj = fs.readFileSync(path.join(PROJ, 'public/js/chat.js'), 'utf8');
+    ok(/id="memBadge"/.test(html) && /function renderMemBadge/.test(cj) && /memory-status/.test(cj) && /dataFolderBtn\(\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8')),
+      '畫面：頁首有記憶狀態指示（輪詢只問這段對話），設定頁有開啟 userdata 資料夾的按鈕');
+
+    await j('PUT', '/api/settings', { memory_auto: before.memory_auto, memory_enabled: before.memory_enabled });
+    await j('DELETE', `/api/characters/${ch.id}`);
   }
 
   console.log(`\n${pass} passed, ${failN} failed`);
