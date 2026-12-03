@@ -1526,10 +1526,12 @@ const EXPORTS = {
     const { id: _, ...book } = store.getWorld(id);
     return { filename: `${book.name}.json`, type: 'application/json; charset=utf-8', data: Buffer.from(JSON.stringify(book, null, 2)) };
   },
+  bigworld: ({ id }) => exportBigWorld(id),
   backup: ({ id }) => gz(backup.backupChunks(id), `AI酒館-${id}`), // 備份讀不到時這裡就丟出錯誤（還沒開始回應）
   all: () => gz(backup.exportAllChunks(), `AI酒館-全部資料-${today()}.tavern`),
 };
-// 在執行酒館的這台電腦上匯出：伺服器直接存到「下載」資料夾，回傳實際的路徑（畫面顯示「已匯出至『…』」）。
+// 在執行酒館的這台電腦上匯出：平常由畫面跳出「另存新檔」視窗（core.js 的 saveWithPicker）；
+// 瀏覽器叫不出那個視窗時才用這裡：伺服器直接存到「下載」資料夾，回傳實際的路徑（畫面顯示「已匯出至『…』」）。
 // 只有這台電腦可以用：別台裝置的檔案應該存在那台裝置上（照舊用瀏覽器下載）
 route('POST', '/api/export-save', async (req, res) => {
   if (!isLoopback(req)) return send(res, 403, { error: '只有執行酒館的這台電腦可以直接存檔，請改用瀏覽器下載' });
@@ -2424,7 +2426,7 @@ route('POST', '/api/bigworlds', async (req, res) => {
   const body = await readJsonBody(req);
   if (body.data != null && (typeof body.data !== 'object' || Array.isArray(body.data))) throw Object.assign(new Error('世界的資料（data）格式不對'), { status: 400 });
   const id = store.saveBigWorld(null, body.data, body.cover ? decodeDataUrl(body.cover) : undefined);
-  send(res, 200, store.getBigWorld(id));
+  send(res, 200, withCardVer('bigworld', id, store.getBigWorld(id))); // ver：編輯頁按「儲存」繼續編輯時，下次存檔要帶回來比對
 });
 route('GET', '/api/bigworlds/:id', (req, res, p) => send(res, 200, withCardVer('bigworld', p.id, store.getBigWorld(p.id))));
 route('PUT', '/api/bigworlds/:id', async (req, res, p) => {
@@ -2437,6 +2439,19 @@ route('PUT', '/api/bigworlds/:id', async (req, res, p) => {
   store.saveBigWorld(p.id, body.data, body.cover ? decodeDataUrl(body.cover) : body.remove_cover ? null : undefined);
   send(res, 200, withCardVer('bigworld', p.id, store.getBigWorld(p.id)));
 });
+/**
+ * 匯出世界卡（JSON）：存檔裡的世界設定（spec: tavern_bigworld_v1），成員多帶角色名稱方便辨認。
+ * 不含封面、成員的角色卡與對話；成員的 id 只在這個酒館裡有意義
+ */
+function exportBigWorld(id) {
+  const w = store.getBigWorld(id);
+  const data = store.normalizeBigWorld(w);
+  const names = new Map(w.members.map(m => [m.id, m.missing ? null : m.name]));
+  data.members = data.members.map(m => ({ name: names.get(m.id) ?? null, ...m }));
+  const json = { ...data, created: w.created || undefined, updated: w.updated || undefined };
+  return { filename: `${data.name}.json`, type: 'application/json; charset=utf-8', data: Buffer.from(JSON.stringify(json, null, 2)) };
+}
+route('GET', '/api/bigworlds/:id/export', (req, res, p) => sendExport(res, exportBigWorld(p.id)));
 route('DELETE', '/api/bigworlds/:id', async (req, res, p) => {
   stopJobs(j => j.char_id === store.WORLD_PREFIX + p.id);
   await stopMemoryJobs(key => key.startsWith(store.WORLD_PREFIX + p.id + '/'));

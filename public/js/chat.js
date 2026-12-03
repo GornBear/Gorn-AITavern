@@ -576,7 +576,8 @@ async function openChatSettings() {
     h('fieldset', {}, h('legend', {}, '記憶與工具'),
       h('p', { class: 'muted' }, memInfo(c) + (s.memory_enabled && c.memory?.trim() && cut ? `｜前 ${cut} 則已壓縮（不再送出原文）` : '')),
       h('div', { class: 'btns' },
-        h('button', { type: 'button', onclick: after(openMemory) }, ic('brain', '檢視／編輯記憶')),
+        // 記憶視窗左下角有「← 返回」，回到這個對話設定
+        h('button', { type: 'button', onclick: () => { closeModal(); openMemory({ back: openChatSettings }).catch(fail); } }, ic('brain', '檢視／編輯記憶')),
         h('button', { type: 'button', onclick: after(openPreview) }, ic('file-text', '檢視送出的提示詞')),
         h('button', { type: 'button', class: 'danger', onclick: after(clearChat) }, ic('eraser', '清空聊天')))),
     // 匯出這段對話：Markdown／純文字方便閱讀，jsonl 是 SillyTavern 的對話格式（可以帶到 SillyTavern 匯入）
@@ -680,7 +681,8 @@ async function watchMemory(charId, chatId) {
     if (fresh.memory_error && Date.now() - fresh.memory_error.time < 60000) toast(`背景整理記憶失敗：${fresh.memory_error.message}`, true, 9000);
   } else renderMemBadge();
 }
-async function openMemory() {
+/** back：從對話設定打開時，左下角的「← 返回」（以及上一頁）回到對話設定；沒有就只能關閉 */
+async function openMemory({ back } = {}) {
   const charId = state.char.id, chatId = state.chatId;
   const chat = await api('GET', `/api/characters/${charId}/chats/${chatId}`);
   const s = state.settings || (await api('GET', '/api/settings')).settings;
@@ -741,7 +743,7 @@ async function openMemory() {
   };
 
   let busy = false;
-  const aiBtn = (label, full) => h('button', { onclick: async e => {
+  const aiBtn = (label, full, title) => h('button', { title, onclick: async e => {
     if (busy) return;
     const b = e.currentTarget;
     if (arcDirty() && !arcReady()) return;
@@ -789,16 +791,22 @@ async function openMemory() {
     h('label', {}, h('span', {}, '記憶內容（可直接編輯；每次都會送給 AI）'), ta, tok),
     h('p', { class: 'muted small-note' }, '提示：「AI 整理新訊息」只會整理還沒整理過的訊息並合併進現有記憶；刪除或改寫了舊訊息時，可以用「全部重新整理」。全部重新整理或手動儲存時會留下上一版，可以按「換回上一版」找回來。'));
   const tabs = tabsUI([['核心記憶', corePane], ['記憶庫', arcEd.el]]);
+  // 下方分兩列：上面是整理記憶的按鈕，下面左邊「← 返回」、右邊取消與儲存（返回不和整理按鈕擠在一起，免得誤按）
   openModal(`記憶：${chat.title}`, h('div', {}, alertBox, tabs.bar, ...tabs.panes), [
-    h('div', { class: 'left' }, aiBtn(ic('bot', 'AI 整理新訊息'), false), aiBtn(ic('list-restart', '全部重新整理'), true), prevBtn),
-    h('button', { 'data-close': true }, '取消'),
-    h('button', { class: 'primary', onclick: async () => {
-      if (!arcReady()) return;
-      try {
-        take(await put({ memory: ta.value, ...(arcDirty() ? { memory_archive: arc } : {}) }));
-        closeModal(); toast('記憶已儲存');
-      } catch (err) { fail(err); }
-    } }, '儲存')], { fixed: true, dirty });
+    h('div', { class: 'mem-tools' },
+      aiBtn(ic('bot', 'AI 整理新訊息'), false, '讓 AI 只整理還沒整理過的訊息，合併進現有的記憶與記憶庫。\n會呼叫 API；要整理的訊息很多時，會先顯示估算的呼叫次數與 tokens。'),
+      aiBtn(ic('list-restart', '全部重新整理'), true, '從第一則訊息開始重新整理整段對話，取代目前的記憶（會留一版，可以按「換回上一版」找回來）。\n刪除或改寫了舊訊息之後使用；記憶庫裡你新增或改過的條目會保留。\n會呼叫 API，對話很長時需要一些時間，會先顯示估算。'),
+      prevBtn),
+    h('div', { class: 'left' }, back ? h('button', { onclick: modalGoBack }, '← 返回') : null),
+    h('div', { class: 'right' },
+      h('button', { 'data-close': true }, '取消'),
+      h('button', { class: 'primary', onclick: async () => {
+        if (!arcReady()) return;
+        try {
+          take(await put({ memory: ta.value, ...(arcDirty() ? { memory_archive: arc } : {}) }));
+          closeModal(); toast('記憶已儲存');
+        } catch (err) { fail(err); }
+      } }, '儲存'))], { fixed: true, dirty, back });
 }
 /**
  * 記憶視窗：要整理的訊息很多時，先說明呼叫次數與 tokens，問要怎麼整理。

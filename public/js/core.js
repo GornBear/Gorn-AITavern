@@ -741,10 +741,58 @@ function download(url) { const a = h('a', { href: url, download: '' }); document
 const onHostMachine = () => ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname);
 /** API 位址是不是自己架的（本機或區網的 LM Studio、Ollama，通常不需要金鑰）；和伺服器 lib/providers.js 的 isLocalHost 相同 */
 const isSelfHostedUrl = u => { try { return /^(localhost|127\.|\[?::1\]?$|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|[\w-]+\.local$)/i.test(new URL(String(u || '')).hostname); } catch { return false; } };
+// 另存新檔視窗的檔案類型（副檔名 → 說明與 MIME）；沒列到的用 application/octet-stream
+const SAVE_TYPES = {
+  '.png': ['PNG 圖片', 'image/png'], '.json': ['JSON 檔', 'application/json'], '.charx': ['角色卡（.charx）', 'application/zip'],
+  '.md': ['Markdown', 'text/markdown'], '.txt': ['純文字', 'text/plain'], '.jsonl': ['SillyTavern 對話（.jsonl）', 'application/jsonl'],
+  '.tavern': ['AI 酒館資料（.tavern）', 'application/gzip'],
+};
+const SAVE_PICKER_USED = 'tavern.savePickerUsed'; // 用過一次之後，另存新檔視窗從上次存的資料夾開始
 /**
- * 匯出（角色卡、世界書、備份、全部資料）。在這台電腦上：伺服器直接存到「下載」資料夾，顯示實際的存檔路徑；
+ * 用「另存新檔」視窗存匯出的檔案（Edge／Chrome 的 showSaveFilePicker，只有在這台電腦上開的畫面能用）。
+ * 先開始下載拿到伺服器給的檔名，再讓你選位置與檔名，下載的內容邊收邊寫進選好的檔案（大檔案不會整份放在記憶體裡）。
+ * 瀏覽器只告訴網頁檔名、不告訴資料夾，所以只顯示「已儲存『檔名』」。
+ * 回傳 'saved'、'cancel'（按了取消，或下載出錯已經顯示原因）、'fallback'（叫不出視窗：改用伺服器直接存到「下載」）
+ */
+async function saveWithPicker(url) {
+  const ctl = new AbortController();
+  let res;
+  try { res = await fetch(url, { signal: ctl.signal, cache: 'no-store' }); } catch { return 'fallback'; }
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    toast(`匯出失敗：${err?.error || `HTTP ${res.status}`}`, true);
+    return 'cancel';
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  let name = 'export';
+  try { name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/i.exec(cd) || [])[1] || name); } catch { /* 檔名解不開：用預設名稱 */ }
+  const ext = (/\.[a-z0-9]{1,15}$/i.exec(name) || [''])[0].toLowerCase();
+  const [desc, mime] = SAVE_TYPES[ext] || ['匯出的檔案', 'application/octet-stream'];
+  const opts = { suggestedName: name, id: 'tavern-export', ...(ext ? { types: [{ description: desc, accept: { [mime]: [ext] } }] } : {}) };
+  // 第一次從「下載」資料夾開始；之後不指定，瀏覽器會記得上次存的資料夾（id 相同的視窗共用）
+  if (!lsGet(SAVE_PICKER_USED)) opts.startIn = 'downloads';
+  let handle;
+  try { handle = await window.showSaveFilePicker(opts); } catch (e) {
+    ctl.abort();
+    return e.name === 'AbortError' ? 'cancel' : 'fallback'; // AbortError＝按了取消；其他（例如等太久、不能再開視窗）改用直接存檔
+  }
+  lsSet(SAVE_PICKER_USED, '1');
+  try {
+    const out = await handle.createWritable();
+    await res.body.pipeTo(out); // 寫完會自己關檔；中途出錯會丟掉寫到一半的內容
+    toast(`已儲存「${handle.name}」`, false, 6000);
+    return 'saved';
+  } catch (e) {
+    ctl.abort();
+    toast(`存檔失敗：${e.message || e}`, true, 8000);
+    return 'cancel';
+  }
+}
+/**
+ * 匯出（角色卡、世界卡、世界書、對話、備份、全部資料）。在這台電腦上：跳出「另存新檔」視窗，自己選位置與檔名；
+ * 瀏覽器叫不出那個視窗時，伺服器直接存到「下載」資料夾並顯示存檔路徑。
  * 別台裝置（手機、區網）或直接存檔失敗時：照舊讓瀏覽器下載（url）。
- * what = { kind: 'char'|'world'|'backup'|'all', id, format }（見 server.js 的 EXPORTS）
+ * what = { kind: 'char'|'bigworld'|'world'|'chat'|'backup'|'all', id, format }（見 server.js 的 EXPORTS）
  */
 async function exportFile(what, url) {
   // 全部資料、備份：太大的檔案匯出得了、卻匯不回來（解壓縮後超過約 5 億字元就解析不了），先提醒
@@ -755,6 +803,7 @@ async function exportFile(what, url) {
       + '要搬到另一台電腦，請改用直接複製資料夾：先關掉兩台電腦的酒館，把 AI 酒館資料夾裡的 userdata 整個複製過去（取代原本的 userdata），再開啟酒館。', { okText: '仍要匯出', danger: false })) return;
   }
   if (!onHostMachine()) { download(url); return toast('已開始下載，檔案會存在這台裝置的下載資料夾'); }
+  if (typeof window.showSaveFilePicker === 'function' && await saveWithPicker(url) !== 'fallback') return;
   try {
     const r = await api('POST', '/api/export-save', what);
     toast(`已匯出至「${r.path}」`, false, 8000);

@@ -459,37 +459,59 @@ async function openBigWorldEditor(id, { back } = {}) {
   });
   const snap = () => JSON.stringify([collect(), cover.url || null, !!cover.remove]);
   let baseline = '';
-  const save = async () => {
+  // 儲存：close＝true 時存完關閉視窗（「儲存並關閉」）；false 時只儲存，繼續編輯（綠色的「儲存」）
+  // 新世界第一次儲存後就有 id：之後再按儲存是更新同一個世界，不會又建一個
+  let savedId = id, saving = false;
+  const save = async (close = true) => {
+    if (saving) return;
     const data = collect();
     if (!data.name) return toast('請輸入世界名稱', true);
     const statusErr = statusEd.check();
     if (statusErr) return toast(statusErr, true);
+    saving = true;
     try {
       const body = { data, cover: cover.url || undefined, remove_cover: cover.remove || undefined };
       // 打開之後在別處改過（card_stale）：讓你選仍要覆蓋、重新讀取或取消
-      const put = force => api('PUT', `/api/bigworlds/${id}`, { ...body, base_ver: w.ver, ...(force ? { force: true } : {}) });
+      const put = force => api('PUT', `/api/bigworlds/${savedId}`, { ...body, base_ver: w.ver, ...(force ? { force: true } : {}) });
       let r;
-      if (isNew) r = await api('POST', '/api/bigworlds', body);
+      const first = !savedId;
+      if (first) r = await api('POST', '/api/bigworlds', body);
       else {
         try { r = await put(false); } catch (e) {
           if (e.code !== 'card_stale') throw e;
           const pick = await askCardStale('世界卡');
           if (pick === 'force') r = await put(true);
-          else { if (pick === 'cancel') closeModal(); else if (pick === 'reload') { closeModal(); openBigWorldEditor(id, { back }).catch(fail); } return; }
+          else { if (pick === 'cancel') closeModal(); else if (pick === 'reload') { closeModal(); openBigWorldEditor(savedId, { back }).catch(fail); } return; }
         }
       }
-      closeModal(); toast(isNew ? '世界已建立' : '世界已儲存');
+      savedId = r.id; w.ver = r.ver;
+      // 封面已經存好：之後只儲存時不用再送一次
+      cover.url = null; cover.remove = false;
+      baseline = snap();
+      if (first) exportBtn.hidden = false; // 存過之後才能匯出
+      if (close) closeModal();
+      toast(first ? '世界已建立' : '世界已儲存');
       if (!$('#chatView').hidden && state.char?.id === WORLD_PREFIX + r.id) await enterChat(state.char.id, state.chatId);
       else await loadChars();
     } catch (e) { fail(e); }
+    finally { saving = false; }
   };
-  const foot = [];
-  if (!isNew) foot.push(h('div', { class: 'left' }, h('button', { class: 'danger', onclick: async () => {
+  // 匯出 JSON：匯出的是存檔裡的內容（還沒儲存的修改不包含在內）
+  const exportBtn = h('button', { title: '匯出世界的設定（JSON）：不含封面與成員的角色卡，還沒儲存的修改不包含在內', hidden: isNew,
+    onclick: async () => {
+      if (snap() !== baseline && !await askConfirm('還有沒儲存的修改，匯出的會是上次儲存的內容。\n要先按「儲存」再匯出嗎？', { okText: '直接匯出', cancelText: '先不要' })) return;
+      exportFile({ kind: 'bigworld', id: savedId }, `/api/bigworlds/${savedId}/export`);
+    } }, ic('export', '匯出 JSON'));
+  const foot = [h('div', { class: 'left' }, exportBtn, isNew ? null : h('button', { class: 'danger', onclick: async () => {
     if (!await askConfirm(`刪除世界「${w.name}」？\n這個世界的所有對話與記憶都會一起移到垃圾桶，${trashDaysText()}角色卡不受影響。`)) return;
-    try { await api('DELETE', `/api/bigworlds/${id}`); } catch (e) { return fail(e); } // 刪除失敗：視窗留著，不顯示成功
+    try { await api('DELETE', `/api/bigworlds/${savedId}`); } catch (e) { return fail(e); } // 刪除失敗：視窗留著，不顯示成功
     closeModal(); toast('已刪除世界'); go('#/');
-  } }, ic('trash-2', '刪除世界'))));
-  foot.push(h('button', { 'data-close': true }, '取消'), h('button', { class: 'primary', onclick: save }, '儲存'));
+  } }, ic('trash-2', '刪除世界')))];
+  // 右邊三顆按鈕放在同一組：視窗窄時左邊那組換行，這三顆不會被拆開（和角色設定相同）
+  foot.push(h('div', { class: 'right' },
+    h('button', { onclick: tryCloseModal }, '取消'),
+    h('button', { class: 'success', title: '儲存目前的內容，繼續編輯', onclick: () => save(false) }, '儲存'),
+    h('button', { class: 'primary', onclick: () => save(true) }, '儲存並關閉')));
   baseline = snap();
   openModal(isNew ? '創建世界' : `世界設定：${w.name}`, h('div', {}, tabBar, ...paneEls), foot, { wide: true, fixed: true, back, dirty: () => snap() !== baseline });
 }

@@ -457,6 +457,10 @@ function rawReq(method, url, headers = {}, body) {
   r = await j('POST', '/api/bigworlds', { data: { name: '星之鎮', intro: '介紹', setting: 'WORLD_SETTING 浮空島嶼 {{world}}', system_prompt: 'WORLD_RULES {{world}}', first_mes: '歡迎 {{user}} 來到 {{world}}', turn_mode: 'narrator', members: [{ id }, { id: card2.id, sys_mode: 'none' }] } });
   ok(r.status === 200 && r.data.members.length === 2 && r.data.members[0].name === '艾迪娜', '建立世界（含兩位角色）', JSON.stringify(r.data).slice(0, 200));
   const wid2 = r.data.id, wkey = 'world-' + wid2;
+  // 建立時就回傳版本：編輯頁按「儲存」繼續編輯，下次存檔帶回來比對，不會被當成別處改過
+  const wver = r.data.ver;
+  r = await j('PUT', `/api/bigworlds/${wid2}`, { data: { ...r.data, members: r.data.members.map(m => ({ id: m.id, sys_mode: m.sys_mode })) }, base_ver: wver });
+  ok(typeof wver === 'string' && wver && r.status === 200, '建立世界時回傳版本，接著用它更新不會被擋', JSON.stringify({ wver, s: r.status }));
   ok(fs.existsSync(path.join(TD, 'bigworld', `星之鎮-${wid2}`, 'world.json')), '世界存在自己的資料夾（名稱-ID）');
   const wfile = fs.readFileSync(path.join(TD, 'bigworld', `星之鎮-${wid2}`, 'world.json'), 'utf8');
   ok(!wfile.includes('ROA_DESC') && wfile.includes(card2.id), '世界卡只存角色 ID，不複製角色卡內容');
@@ -481,6 +485,17 @@ function rawReq(method, url, headers = {}, body) {
   ok(r.status === 200 && r.data.memory && r.data.memory_upto === r.data.messages.length, '世界對話也有記憶', JSON.stringify(r.data).slice(0, 150));
   const covRes = await fetch(`${B}/api/bigworlds/${wid2}/cover`);
   ok(covRes.status === 200 && covRes.headers.get('content-type').includes('svg'), '預設風景封面');
+  // 匯出世界卡（JSON）：存檔裡的設定，成員多帶名稱；不含角色卡內容、對話與執行時才有的欄位
+  const wexRes = await fetch(`${B}/api/bigworlds/${wid2}/export`);
+  const wex = await wexRes.json();
+  ok(wexRes.status === 200 && decodeURIComponent(wexRes.headers.get('content-disposition')).includes('星之鎮.json'), '匯出世界卡：檔名是世界名稱', wexRes.headers.get('content-disposition'));
+  ok(wex.spec === 'tavern_bigworld_v1' && wex.name === '星之鎮' && wex.members.length === 2 && wex.members[0].name === '艾迪娜' && wex.members[1].sys_mode === 'custom' && wex.members[1].sys_custom === 'ROA_CUSTOM_RULE',
+    '匯出世界卡：設定與成員（含名稱）', JSON.stringify(wex).slice(0, 200));
+  ok(!('id' in wex) && !('key' in wex) && !('ver' in wex) && !('img_ver' in wex) && !JSON.stringify(wex).includes('ROA_DESC') && !('expressions' in wex.members[0]), '匯出世界卡：不含 id、版本、角色卡內容與表情圖', Object.keys(wex).join());
+  r = await j('POST', '/api/export-save', { kind: 'bigworld', id: wid2 });
+  ok(r.status === 200 && r.data.path.endsWith('.json'), '匯出世界卡：直接存檔', JSON.stringify(r.data));
+  if (r.data.path) try { fs.unlinkSync(r.data.path); } catch { /* 沒存成就不用刪 */ }
+  ok((await fetch(`${B}/api/bigworlds/no-such-world/export`)).status === 404, '匯出不存在的世界：404');
   // ===== 大世界：輪流發言 =====
   await j('PUT', `/api/bigworlds/${wid2}`, { data: { name: '星之鎮', first_mes: '開場', turn_mode: 'turns', max_replies: 3, narrator: 'round', allow_interrupt: false, members: [{ id }, { id: card2.id }] } });
   let tc = (await j('POST', `/api/characters/${wkey}/chats`, {})).data;
@@ -2595,6 +2610,8 @@ function rawReq(method, url, headers = {}, body) {
     ok(r1.status === 200 && r1.data.path.endsWith('.png') && extractCard(fs.readFileSync(r1.data.path))?.data?.name === '匯出:測試', '匯出 PNG：存到下載資料夾，圖片裡帶著角色資料', JSON.stringify(r1.data));
     const dl = await fetch(B + `/api/characters/${ec.id}/export?format=json`);
     ok(dl.status === 200 && /filename\*=UTF-8''/.test(dl.headers.get('content-disposition') || '') && (await dl.json()).data.name === '匯出:測試', '瀏覽器下載的匯出照舊可以用');
+    const cdHead = (await fetch(B + `/api/characters/${ec.id}/export?format=png`)).headers.get('content-disposition') || '';
+    ok(/filename\*=UTF-8''[^;]+\.png$/.test(cdHead) && decodeURIComponent(cdHead.split("''")[1]).startsWith('匯出:測試'), '匯出：下載的檔名放在 filename*（另存新檔視窗的預設檔名）', cdHead);
     await j('DELETE', `/api/characters/${ec.id}`);
     // 其他匯出：世界書、備份、全部資料（下載和直接存檔是同一份內容與檔名）
     const wb = (await j('POST', '/api/worlds', { name: '匯出世界書', entries: [{ keys: ['k'], content: 'c' }] })).data;
@@ -2613,6 +2630,12 @@ function rawReq(method, url, headers = {}, body) {
     // 不認得的種類、奇怪的 ID：拒絕，不會寫到別的地方
     const bad = await Promise.all([{ kind: 'nope' }, { kind: 'toString' }, { kind: 'world', id: '../../x' }, { kind: 'backup', id: '../secret.tavern' }].map(b => j('POST', '/api/export-save', b)));
     ok(bad.every(x => x.status === 400), '直接存檔：不認得的種類、不合法的 ID 回 400', JSON.stringify(bad.map(x => x.status)));
+    // 另存新檔：畫面先開始下載、從 Content-Disposition 拿檔名，再跳出視窗；叫不出視窗才改用伺服器直接存檔
+    const coreJs = fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8');
+    const exportFn = coreJs.slice(coreJs.indexOf('async function exportFile('));
+    ok(/showSaveFilePicker\(opts\)/.test(coreJs) && /filename\\\*=UTF-8''/.test(coreJs)
+      && exportFn.indexOf('saveWithPicker(url)') > 0 && exportFn.indexOf('saveWithPicker(url)') < exportFn.indexOf("'/api/export-save'"),
+      '匯出：這台電腦上先用另存新檔視窗，叫不出來才直接存到下載資料夾');
   }
 
   // ===== 前端：狀態欄面板外框、用到的圖示都存在 =====

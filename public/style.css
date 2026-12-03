@@ -596,6 +596,8 @@ q { quotes: none; }
 .modal-foot:empty { display: none; }
 .modal-foot .left { margin-right: auto; display: flex; gap: 8px; flex-wrap: wrap; flex: 1 1 0; min-width: 0; }
 .modal-foot .right { display: flex; gap: 8px; flex: none; margin-left: auto; }
+/* 記憶視窗：整理記憶的按鈕單獨一列，放在返回、取消、儲存的上面 */
+.modal-foot .mem-tools { flex: 1 0 100%; display: flex; gap: 8px; flex-wrap: wrap; padding-bottom: 10px; margin-bottom: 2px; border-bottom: 1px dashed var(--border); }
 
 .form { display: grid; gap: 12px; }
 .form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 14px; min-width: 0; }
