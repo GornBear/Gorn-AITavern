@@ -17,9 +17,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("葛恩")]                 // 公司
 [assembly: AssemblyCopyright("© 2026 葛恩")]        // 著作權
 [assembly: AssemblyDescription("AI 酒館啟動程式（啟動本機伺服器並開啟應用程式視窗）Made by 葛恩 with Claude.")] // 註解
-[assembly: AssemblyVersion("2.1.3.0")]
-[assembly: AssemblyFileVersion("2.1.3.0")]          // 檔案版本
-[assembly: AssemblyInformationalVersion("2.1.3")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
+[assembly: AssemblyVersion("2.1.4.0")]
+[assembly: AssemblyFileVersion("2.1.4.0")]          // 檔案版本
+[assembly: AssemblyInformationalVersion("2.1.4")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
 
 static class Launcher
 {
@@ -37,6 +37,10 @@ static class Launcher
 
         if (!File.Exists(Path.Combine(dir, "launch.js")))
             return Fail("找不到 launch.js。\n\n請把「AI 酒館.exe」放在 AI 酒館的資料夾裡（和 server.js、launch.js 同一層）。");
+
+        // 資料夾搬過家：把工作列、開始功能表裡還指向舊位置的 AI 酒館捷徑改到這裡（不然圖示會是空白的）
+        string exe = Process.GetCurrentProcess().MainModule.FileName;
+        try { Taskbar.FixMovedShortcuts(Taskbar.PinnedDir, exe); } catch { }
 
         // 優先使用電腦上安裝的 Node.js；沒有安裝時，若資料夾裡有內附版本（runtime\node.exe）就詢問要不要用它
         // （環境變數 TAVERN_IGNORE_SYSTEM_NODE=1 會假裝沒有安裝，只用來測試詢問視窗）
@@ -128,7 +132,6 @@ static class Launcher
         // 最多等 20 秒：
         // - 這段時間內就失敗結束（例如程式出錯）時顯示原因
         // - 視窗出現後替它加上「釘選到工作列」用的資訊，之後就交給 launch.js
-        string exe = Process.GetCurrentProcess().MainModule.FileName;
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < 20000)
         {
@@ -385,5 +388,92 @@ static class Taskbar
         var pv = new PropVariant { vt = 31 /* VT_LPWSTR */, p = Marshal.StringToCoTaskMemUni(value) };
         try { store.SetValue(ref key, ref pv); }
         finally { Marshal.FreeCoTaskMem(pv.p); }
+    }
+
+    // ── 資料夾搬家後修正捷徑 ──
+    // 視窗第一次出現時，Windows 會依上面的「重新啟動」資訊在 User Pinned\ImplicitAppShortcuts 建一個捷徑（釘選到工作列、開始功能表也是），
+    // 記下的是當時 exe 的完整路徑，之後資料夾搬走了也不會更新，工作列的圖示就變成空白、按右鍵 → 內容看到的還是舊位置。
+
+    /** Windows 存放釘選與自動建立的 App 捷徑的資料夾（底下有 TaskBar、StartMenu、ImplicitAppShortcuts） */
+    public static string PinnedDir
+    {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned"); }
+    }
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink { }
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int cch, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr pidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int cch);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int cch);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int cch);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int showCmd);
+        void SetShowCmd(int showCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int cch, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr hwnd, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
+    }
+
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant pv);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern void SHChangeNotify(int eventId, uint flags, string item1, IntPtr item2);
+
+    /**
+     * 找出 dir 底下 AppUserModelID 是 AI 酒館、但指向的 exe 已經不存在的捷徑，改成指向 exe；回傳改了幾個。
+     * 只動帶有 AI 酒館 AppID 的捷徑（都是 Windows 依視窗資訊建的）；舊位置的 exe 還在（例如電腦上有兩份酒館）就不動
+     */
+    public static int FixMovedShortcuts(string dir, string exe)
+    {
+        if (!Directory.Exists(dir)) return 0;
+        int n = 0;
+        foreach (string lnk in Directory.GetFiles(dir, "*.lnk", SearchOption.AllDirectories))
+        {
+            try { if (FixShortcut(lnk, exe)) n++; } catch { }
+        }
+        return n;
+    }
+
+    static bool FixShortcut(string lnk, string exe)
+    {
+        object obj = new ShellLink();
+        try
+        {
+            var file = (System.Runtime.InteropServices.ComTypes.IPersistFile)obj;
+            file.Load(lnk, 2 /* STGM_READWRITE */);
+            if (ReadString((IPropertyStore)obj, KeyId) != AppId) return false;
+
+            var link = (IShellLinkW)obj;
+            var sb = new StringBuilder(1024);
+            link.GetPath(sb, sb.Capacity, IntPtr.Zero, 4 /* SLGP_RAWPATH */);
+            string target = Environment.ExpandEnvironmentVariables(sb.ToString());
+            if (target.Length == 0 || string.Equals(target, exe, StringComparison.OrdinalIgnoreCase) || File.Exists(target)) return false;
+
+            link.SetPath(exe);
+            link.SetWorkingDirectory(Path.GetDirectoryName(exe));
+            link.SetIconLocation(exe, 0);
+            file.Save(lnk, true);
+            SHChangeNotify(0x2000 /* SHCNE_UPDATEITEM */, 0x5 /* SHCNF_PATHW */, lnk, IntPtr.Zero); // 讓檔案總管重新讀圖示
+            return true;
+        }
+        finally { Marshal.ReleaseComObject(obj); }
+    }
+
+    static string ReadString(IPropertyStore store, PropertyKey key)
+    {
+        PropVariant pv;
+        store.GetValue(ref key, out pv);
+        try { return pv.vt == 31 /* VT_LPWSTR */ ? Marshal.PtrToStringUni(pv.p) : null; }
+        finally { PropVariantClear(ref pv); }
     }
 }
