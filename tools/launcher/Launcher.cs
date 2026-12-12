@@ -17,9 +17,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("葛恩")]                 // 公司
 [assembly: AssemblyCopyright("© 2026 葛恩")]        // 著作權
 [assembly: AssemblyDescription("AI 酒館啟動程式（啟動本機伺服器並開啟應用程式視窗）Made by 葛恩 with Claude.")] // 註解
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]          // 檔案版本
-[assembly: AssemblyInformationalVersion("2.2.0")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
+[assembly: AssemblyVersion("2.2.1.0")]
+[assembly: AssemblyFileVersion("2.2.1.0")]          // 檔案版本
+[assembly: AssemblyInformationalVersion("2.2.1")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
 
 static class Launcher
 {
@@ -45,20 +45,25 @@ static class Launcher
         // 優先使用電腦上安裝的 Node.js；沒有安裝時，若資料夾裡有內附版本（runtime\node.exe）就詢問要不要用它
         // （環境變數 TAVERN_IGNORE_SYSTEM_NODE=1 會假裝沒有安裝，只用來測試詢問視窗）
         string node = Environment.GetEnvironmentVariable("TAVERN_IGNORE_SYSTEM_NODE") == "1" ? null : FindNode();
-        // 安裝的 Node.js 太舊（低於 MinNode）：有內附版本就改用內附的（照下面的流程詢問，說明是版本太舊），沒有就說明要更新
+        // 安裝的 Node.js 太舊（低於 MinNode）或有已知問題（BadNode）：有內附版本就改用內附的（照下面的流程詢問，說明原因），沒有就說明要更新
         int major = node == null ? 0 : NodeMajor(node);
-        string oldVersion = null; // 安裝的版本太舊時記下來（詢問視窗要說明原因）
-        if (node != null && major > 0 && major < MinNode)
+        string oldVersion = null; // 安裝的版本不能用時記下來（詢問視窗要說明原因）
+        bool badVersion = false;  // true：原因是版本有已知問題（不是太舊）
+        if (node != null && major > 0 && (major < MinNode || BadNode(major)))
         {
+            badVersion = BadNode(major);
+            string ver = FileVersionInfo.GetVersionInfo(node).ProductVersion ?? major.ToString();
             if (!File.Exists(Path.Combine(dir, @"runtime\node.exe")))
             {
-                var r = MessageBox.Show("電腦上安裝的 Node.js 是 " + major + " 版，太舊了，AI 酒館需要 " + MinNode + " 以上的版本。\n\n"
+                var r = MessageBox.Show((badVersion
+                        ? "電腦上安裝的 Node.js 是 v" + ver + "，這個版本在 Windows 上有已知問題（可能讓 AI 酒館無法啟動、資料刪不掉），而且已經停止維護。\n\n"
+                        : "電腦上安裝的 Node.js 是 " + major + " 版，太舊了，AI 酒館需要 " + MinNode + " 以上的版本。\n\n")
                     + "請到 Node.js 的網站下載並安裝 LTS 版（會直接更新原本的版本），裝好後再開一次。\n\n要現在開啟 Node.js 的下載頁面嗎？",
                     Title, MessageBoxButtons.YesNo, MessageBoxIcon.Error);
                 if (r == DialogResult.Yes) Process.Start("https://nodejs.org/");
                 return 1;
             }
-            oldVersion = FileVersionInfo.GetVersionInfo(node).ProductVersion ?? major.ToString();
+            oldVersion = ver;
             node = null;
         }
         bool bundled = false;
@@ -78,7 +83,7 @@ static class Launcher
             if (!RememberedBundled(prefs))
             {
                 bool remember;
-                var choice = NodeChoice.Ask(FileVersionInfo.GetVersionInfo(inside).ProductVersion, oldVersion, MinNode, out remember);
+                var choice = NodeChoice.Ask(FileVersionInfo.GetVersionInfo(inside).ProductVersion, oldVersion, badVersion, MinNode, out remember);
                 if (choice == NodeChoice.Result.Install)
                 {
                     // 選擇自己安裝：開下載頁之前，順便提醒裝好以後可以刪掉內附的 Node.js
@@ -95,10 +100,12 @@ static class Launcher
                     try { Directory.CreateDirectory(Path.GetDirectoryName(prefs)); File.WriteAllText(prefs, "bundled_node=always\r\n"); } catch { }
                 }
             }
-            // 內附的版本也太舊（很舊的分享版）：說明要更新
+            // 內附的版本也不能用（很舊的分享版）：說明要更新
             int innerMajor = NodeMajor(inside);
             if (innerMajor > 0 && innerMajor < MinNode)
                 return Fail("內附的 Node.js 是 " + innerMajor + " 版，太舊了，AI 酒館需要 " + MinNode + " 以上的版本。\n\n請到 https://nodejs.org/ 安裝 LTS 版，或下載新版的 AI 酒館。");
+            if (BadNode(innerMajor))
+                return Fail("內附的 Node.js 是 " + innerMajor + " 版，這個版本在 Windows 上有已知問題。\n\n請到 https://nodejs.org/ 安裝 LTS 版，或下載新版的 AI 酒館。");
             node = inside;
             bundled = true;
         }
@@ -136,7 +143,15 @@ static class Launcher
         while (sw.ElapsedMilliseconds < 20000)
         {
             if (proc.HasExited && proc.ExitCode != 0)
-                return Fail("AI 酒館沒有正常啟動：\n\n" + Tail(ReadLog(log), 1200) + "\n\n完整紀錄在 data\\" + logName + "；也可以執行 start.bat 查看。");
+            {
+                // 紀錄是空的：程式還沒印出任何東西就結束了，通常是 Node.js 本身當掉。附上結束代碼與 Node.js 版本，回報問題時才查得出原因
+                string text = ReadLog(log);
+                if (text.Length == 0)
+                    text = "（沒有任何輸出：通常是 Node.js 本身當掉了。可以試試到 https://nodejs.org/ 安裝最新的 LTS 版。）";
+                return Fail("AI 酒館沒有正常啟動：\n\n" + Tail(text, 1200)
+                    + "\n\n結束代碼：" + ExitCodeText(proc.ExitCode) + "　Node.js：" + NodeVersion(node) + (bundled ? "（內附）" : "") + "\n" + node
+                    + "\n\n完整紀錄在 data\\" + logName + "；也可以執行 start.bat 查看。");
+            }
             if (Taskbar.TagAppWindows(exe) > 0) break;
             Thread.Sleep(300);
         }
@@ -145,10 +160,27 @@ static class Launcher
 
     const int MinNode = 22; // 和 package.json 的 engines 一致
 
+    /**
+     * 有已知問題、不能用的版本：23、25（單數版、已經停止維護）的 fs 在 Windows 上處理中文路徑有問題，會讓 AI 酒館無聲當掉。
+     * 和 lib/version.js 的 BAD_NODE_MAJORS 一致
+     */
+    static bool BadNode(int major) { return major == 23 || major == 25; }
+
     /** node.exe 的主版本號（讀檔案的版本資訊，不用執行它）；讀不到時回傳 0（不擋下） */
     static int NodeMajor(string node)
     {
         try { return FileVersionInfo.GetVersionInfo(node).ProductMajorPart; } catch { return 0; }
+    }
+
+    static string NodeVersion(string node)
+    {
+        try { return "v" + FileVersionInfo.GetVersionInfo(node).ProductVersion; } catch { return "（讀不到版本）"; }
+    }
+
+    /** 結束代碼：Windows 的當機代碼（例如 0xC0000005 記憶體存取錯誤）用十六進位顯示，比較好查 */
+    static string ExitCodeText(int code)
+    {
+        return code < 0 || code > 0xFFFF ? "0x" + ((uint)code).ToString("X8") : code.ToString();
     }
 
     static string FindNode()
@@ -217,8 +249,11 @@ static class NodeChoice
 {
     public enum Result { Bundled, Install, Cancel }
 
-    /** oldVersion：安裝的 Node.js 太舊時是那個版本（標題與說明改成「版本太舊」）；沒有安裝時是 null */
-    public static Result Ask(string version, string oldVersion, int minNode, out bool remember)
+    /**
+     * oldVersion：安裝的 Node.js 不能用時是那個版本（標題與說明改成「版本太舊」）；沒有安裝時是 null。
+     * bad：不能用的原因是版本有已知問題（不是太舊）
+     */
+    public static Result Ask(string version, string oldVersion, bool bad, int minNode, out bool remember)
     {
         var form = new Form
         {
@@ -236,15 +271,18 @@ static class NodeChoice
         var width = new Size(S(500), 0);
         panel.Controls.Add(new Label
         {
-            Text = oldVersion != null ? "這台電腦的 Node.js 版本太舊" : "這台電腦沒有安裝 Node.js", AutoSize = true,
+            Text = oldVersion == null ? "這台電腦沒有安裝 Node.js" : bad ? "這台電腦的 Node.js 版本有已知問題" : "這台電腦的 Node.js 版本太舊", AutoSize = true,
             Font = new Font(form.Font.FontFamily, form.Font.Size * 1.3f, FontStyle.Bold), Margin = new Padding(0, 0, 0, S(10)),
         });
         panel.Controls.Add(new Label
         {
             AutoSize = true, MaximumSize = width, Margin = new Padding(0, 0, 0, S(10)),
             Text = oldVersion != null
-                ? "這台電腦安裝的 Node.js 是 v" + oldVersion + "，AI 酒館需要 " + minNode + " 以上的版本。你可以使用資料夾裡內附的 Node.js（v" + version + "）直接執行，"
-                    + "不用更新任何東西；也可以自己更新 Node.js（建議：到下載頁安裝 LTS 版，會直接取代舊版）。"
+                ? "這台電腦安裝的 Node.js 是 v" + oldVersion + (bad
+                        ? "，這個版本在 Windows 上有已知問題（可能讓 AI 酒館無法啟動、資料刪不掉），而且已經停止維護。"
+                        : "，AI 酒館需要 " + minNode + " 以上的版本。")
+                    + "你可以使用資料夾裡內附的 Node.js（v" + version + "）直接執行，"
+                    + "不用更新任何東西；也可以自己更新 Node.js（建議：到下載頁安裝 LTS 版，會直接取代目前的版本）。"
                 : "AI 酒館需要 Node.js 才能執行。你可以使用資料夾裡內附的 Node.js（v" + version + "）直接執行，"
                     + "不用安裝任何東西；也可以自己安裝 Node.js（建議，會自動取得安全性更新）。",
         });

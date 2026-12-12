@@ -17,7 +17,7 @@ const memlib = require('./lib/memory');
 const { streamChat, listModels, isSelfHosted } = require('./lib/providers');
 const { NARRATOR, DIRECTOR_MAX_TOKENS, DIRECTOR_TEMPERATURE, cleanSpeakerText, playRound, restorePresent } = require('./lib/turns');
 const backup = require('./lib/backup');
-const { stripThink, timeStamp, saveToDownloads, saveStreamToDownloads, releaseHighlights } = require('./lib/util');
+const { stripThink, timeStamp, saveToDownloads, saveStreamToDownloads, removePath, releaseHighlights } = require('./lib/util');
 const zlib = require('zlib');
 const { spawn } = require('child_process');
 const { Readable } = require('stream');
@@ -1607,8 +1607,8 @@ route('GET', '/api/runtime', (req, res) => send(res, 200, runtimeStatus()));
 // 刪除、重建只有這台電腦可以（和清理快取、直接存檔一樣；區網裡的其他裝置只能查看）
 route('DELETE', '/api/runtime', (req, res) => {
   if (!isLoopback(req)) return send(res, 403, { error: '只有執行酒館的這台電腦可以刪除內附的 Node.js' });
-  if (runtimeNode.runningBundled()) return send(res, 409, { error: '酒館現在就是用內附的 Node.js 在執行（這台電腦沒有安裝 Node.js），不能刪除' });
-  try { fs.rmSync(runtimeNode.EXE, { force: true }); } // README.txt 留著：打包時會換成實際複製的版本
+  if (runtimeNode.runningBundled()) return send(res, 409, { error: '酒館現在就是用內附的 Node.js 在執行（這台電腦沒有安裝可用的 Node.js），不能刪除' });
+  try { removePath(runtimeNode.EXE); } // README.txt 留著：打包時會換成實際複製的版本
   catch (e) { return send(res, 500, { error: `刪除失敗：${e.message}` }); }
   send(res, 200, runtimeStatus());
 });
@@ -2534,7 +2534,7 @@ route('POST', '/api/bigworlds/organize-rules', async (req, res) => {
       `時間：${new Date().toLocaleString('zh-TW', { hour12: false })}\n模型：${info.model}\n結束原因：${r.stop_reason || '（未提供）'}\n\n===== 回覆 =====\n${out}\n\n===== 思考內容 =====\n${reasoning || '（無）'}\n`);
   } catch { /* 存不了不影響整理 */ }
   const parsed = organize.parseResult(out, members.map(m => m.ref), { stopReason: r.stop_reason, reasoning });
-  if (members.every(m => m.ref in parsed.keep)) { try { fs.rmSync(lastFile, { force: true }); } catch { /* 刪不掉：下次整理會覆蓋 */ } }
+  if (members.every(m => m.ref in parsed.keep)) { try { removePath(lastFile); } catch { /* 刪不掉：下次整理會覆蓋 */ } }
   send(res, 200, {
     ...info, usage: r.usage || null, shared: parsed.shared, conflicts: parsed.conflicts,
     // keep 為 null：AI 沒有回傳這位角色的結果（套用時保留原本的內容）
@@ -2706,6 +2706,9 @@ const ready = (async () => {
   // 一定有一個使用中的模型設定檔：舊資料沒有的話，用目前的設定（含金鑰）建立一個
   try { const p = store.ensureProfile(); if (p) console.log(`  已用目前的設定建立模型設定檔「${p.name}」`); }
   catch (e) { console.warn('[設定] 建立模型設定檔失敗：', e.message); }
+  // 清掉垃圾桶裡超過保留天數的項目（在啟動訊息之後做：出問題時啟動紀錄裡看得到進行到哪裡）
+  try { const n = store.purgeTrash(); if (n) console.warn(`[垃圾桶] 有 ${n} 個過期的項目刪不掉（可能正被其他程式使用），下次啟動時再試`); }
+  catch (e) { console.warn('[垃圾桶] 清理過期項目失敗：', e.message); }
   // 每次啟動自動備份一次（和上一份完全相同時略過），並刪掉超過保留份數的舊備份
   // 非同步進行：讀檔、壓縮時伺服器照常回應（開程式時第一頁不會因為備份而變慢）
   startupBackupRun = backup.startupBackupAsync(store.getSettings().backup_keep)

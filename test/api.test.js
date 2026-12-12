@@ -1924,6 +1924,78 @@ function rawReq(method, url, headers = {}, body) {
   // 清空垃圾桶
   r = await j('DELETE', '/api/trash');
   ok(r.status === 200 && r.data.removed > 0 && r.data.items.length === 0, '清空垃圾桶', JSON.stringify({ removed: r.data.removed, left: r.data.items?.length }));
+  // 刪除檔案、資料夾不用 fs.rmSync（Node.js 23、25 在 Windows 上遇到中文路徑會讓程式無聲當掉），改用 lib/util.js 的 removePath
+  {
+    const { removePath } = require('../lib/util');
+    const { knownBadNode } = require('../lib/version');
+    const os = require('os');
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-rm-酒館-'));
+    const target = path.join(base, '🌸角色ゆめ简体（刪除於 20261204-002915）');
+    fs.mkdirSync(path.join(target, 'chats', '子資料夾'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'card.json'), '{}');
+    fs.writeFileSync(path.join(target, 'chats', '子資料夾', '對話.json'), '{}');
+    const ro = path.join(target, 'chats', '唯讀.json');
+    fs.writeFileSync(ro, '{}'); fs.chmodSync(ro, 0o444);
+    const outside = path.join(base, '不能刪的資料');
+    fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, '重要.txt'), 'x');
+    let linked = false; // 連到外面的 junction（Windows）／符號連結：只能刪連結本身
+    try { fs.symlinkSync(outside, path.join(target, '連結'), 'junction'); linked = true; } catch { /* 沒有權限建立連結：略過這部分 */ }
+    let err = null;
+    try { removePath(target); removePath(path.join(base, '本來就不存在')); } catch (e) { err = e; }
+    ok(!err && !fs.existsSync(target) && fs.existsSync(path.join(outside, '重要.txt')),
+      `removePath：刪掉含 emoji、日文、簡體、唯讀檔的資料夾${linked ? '，連結只刪連結本身' : ''}；不存在的不報錯`, err && err.message);
+    // 刪不掉時丟出錯誤（不會讓程式當掉）；暫時被鎖住的會照 retries 重試
+    const f = path.join(base, '鎖住.json');
+    fs.writeFileSync(f, '{}');
+    const origUnlink = fs.unlinkSync;
+    let calls = 0;
+    fs.unlinkSync = function (p, ...rest) { if (String(p) === f && ++calls <= 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return origUnlink.call(this, p, ...rest); };
+    let e1 = null;
+    try { removePath(f); } catch (e) { e1 = e; }
+    try { removePath(f, { retries: 3, delay: 1 }); } catch { /* 下面檢查 */ }
+    fs.unlinkSync = origUnlink;
+    ok(e1 && e1.code === 'EBUSY' && !fs.existsSync(f), 'removePath：被鎖住時丟出錯誤；有設定重試時，解鎖後就刪掉', `${e1 && e1.code}/${fs.existsSync(f)}`);
+    fs.rmSync(base, { recursive: true, force: true });
+    // 程式裡不再用 fs.rmSync（測試、打包工具這些在開發的電腦上執行，不受影響）
+    const srcFiles = ['server.js', 'launch.js', ...fs.readdirSync(path.join(PROJ, 'lib')).filter(n => n.endsWith('.js')).map(n => 'lib/' + n)];
+    const users = srcFiles.filter(n => /\bfs\.(promises\.)?rmSync\s*\(|\brmSync\s*\(/.test(fs.readFileSync(path.join(PROJ, n), 'utf8').replace(/\/\/.*$/gm, '')));
+    ok(!users.length, '執行時的程式（server.js、launch.js、lib/）不用 fs.rmSync', users.join(', '));
+    ok(knownBadNode('v23.11.0', 'win32') && knownBadNode('v25.5.0', 'win32') && !knownBadNode('v22.24.0', 'win32') && !knownBadNode('v24.24.0', 'win32')
+      && !knownBadNode('v26.13.1', 'win32') && !knownBadNode('v23.11.0', 'darwin'), 'Node.js 23、25 在 Windows 上算有問題的版本，其他版本不算');
+  }
+  // 清過期的垃圾桶項目：一項刪不掉不影響其他項（以前整個種類都會略過），回傳刪不掉的數目
+  {
+    const store = require('../lib/storage');
+    const mk = name => {
+      const c = path.join(TD, 'trash', 'chats', `${name}（刪除於 20200101-000000）.json`);
+      fs.mkdirSync(path.dirname(c), { recursive: true });
+      fs.writeFileSync(c, '{}');
+      fs.writeFileSync(c + '.trash.json', JSON.stringify({ id: name, kind: 'chats', deleted: Date.now() - 400 * 86400000 }));
+      return c;
+    };
+    const a = mk('aaapurge1'), b = mk('bbbpurge2');
+    const origUnlink = fs.unlinkSync;
+    fs.unlinkSync = function (p, ...rest) { if (String(p) === a) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return origUnlink.call(this, p, ...rest); };
+    let n;
+    try { n = store.purgeTrash(); } finally { fs.unlinkSync = origUnlink; }
+    ok(n === 1 && fs.existsSync(a) && !fs.existsSync(b) && !fs.existsSync(b + '.trash.json'), '清垃圾桶：一項刪不掉，其他過期的照樣清掉', `${n}/${fs.existsSync(a)}/${fs.existsSync(b)}`);
+    ok(store.purgeTrash() === 0 && !fs.existsSync(a), '清垃圾桶：下次再清就刪掉了');
+    // 載入 lib/storage.js 時不清（那時還沒有任何輸出，出事時啟動紀錄會是空的）：由伺服器啟動後才清
+    const os = require('os'), { execFileSync } = require('child_process');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-purge-'));
+    const data = path.join(dir, 'data');
+    const c = path.join(data, 'trash', 'chats', 'old1（刪除於 20200101-000000）.json');
+    fs.mkdirSync(path.dirname(c), { recursive: true });
+    fs.writeFileSync(c, '{}');
+    fs.utimesSync(c, new Date(2020, 0, 1), new Date(2020, 0, 1)); // 沒有 .trash.json：用修改時間判斷過期
+    let out = '';
+    try {
+      out = execFileSync(process.execPath, ['-e', `const s = require(${JSON.stringify(path.join(PROJ, 'lib/storage.js'))}); console.log(require('fs').existsSync(${JSON.stringify(c)}) ? 'KEPT' : 'GONE'); s.purgeTrash(); console.log(require('fs').existsSync(${JSON.stringify(c)}) ? 'KEPT' : 'GONE')`],
+        { cwd: PROJ, encoding: 'utf8', env: { ...process.env, TAVERN_DATA_DIR: data, TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json') }, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { out = String(e.stdout || '') + String(e.stderr || e.message); }
+    ok(/KEPT\s+GONE/.test(out), '載入 lib/storage.js 時不清垃圾桶，呼叫 purgeTrash 才清', out.slice(-200));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   // 舊版結構的備份：匯入後自動整理成新結構
   const oldCard = JSON.stringify({ data: { name: '舊版角色', tags: [] }, created: 1, updated: 1 });
   const oldChat = id => JSON.stringify({ id, title: '舊對話', messages: [{ role: 'assistant', content: 'OLD_LAYOUT_MSG' }], created: 1, updated: 1 });
@@ -3142,6 +3214,29 @@ function rawReq(method, url, headers = {}, body) {
       ok(out.includes('DONE') && fs.existsSync(path.join(data, 'char', 'a-1', 'card.json')) && fs.existsSync(path.join(data, 'worlds', 'new.json'))
         && !fs.existsSync(path.join(data, 'worlds', 'old.json')) && !fs.readdirSync(data).some(n => n.startsWith('.restore-')),
       '還原中斷：缺少的資料夾搬回原位、已經換上的不動，暫存資料夾清掉', out.slice(-300));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    // 還原完成、但舊資料清不掉（被防毒軟體鎖住）：留下「已完成」標記，下次啟動不會把被換掉的舊資料搬回來
+    {
+      const os = require('os'), { execFileSync } = require('child_process');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-restore-done-'));
+      const data = path.join(dir, 'data');
+      fs.mkdirSync(path.join(data, 'char', 'a-1'), { recursive: true });
+      fs.writeFileSync(path.join(data, 'char', 'a-1', 'card.json'), '{"data":{"name":"A"}}');
+      fs.writeFileSync(path.join(data, 'background.png'), Buffer.from('89504e470d0a1a0a0000', 'hex')); // 還原的備份裡沒有背景圖
+      const env = { ...process.env, TAVERN_DATA_DIR: data, TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json') };
+      const run = code => { try { return execFileSync(process.execPath, ['-e', code], { cwd: PROJ, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return String(e.stdout || '') + String(e.stderr || e.message); } };
+      const bkPath = JSON.stringify(path.join(PROJ, 'lib/backup.js'));
+      const out1 = run(`const fs = require('fs'); const bk = require(${bkPath});
+        const orig = fs.unlinkSync; fs.unlinkSync = function (p, ...r) { if (/\\.restore-old-\\d+[\\\\/]/.test(String(p))) throw Object.assign(new Error('locked'), { code: 'EBUSY' }); return orig.call(this, p, ...r); };
+        bk.restore({ app: 'ai-tavern', version: 1, files: { 'settings.json': { t: '{}' }, 'char/b-2/card.json': { t: '{"data":{"name":"B"}}' } } });
+        fs.unlinkSync = orig; console.log('LEFT ' + fs.readdirSync(process.env.TAVERN_DATA_DIR).filter(n => n.startsWith('.restore-')).join(','));`);
+      const left = /LEFT (.*)/.exec(out1)?.[1] || '';
+      ok(/\.restore-old-\d+(,|$)/.test(left) && /\.restore-old-\d+\.done/.test(left), '還原後舊資料清不掉：留下「已完成」標記', out1.slice(-300));
+      const out2 = run(`require(${bkPath}).startupBackup(0); console.log('DONE')`);
+      ok(out2.includes('DONE') && !fs.existsSync(path.join(data, 'background.png')) && fs.existsSync(path.join(data, 'char', 'b-2', 'card.json'))
+        && !fs.existsSync(path.join(data, 'char', 'a-1')) && !fs.readdirSync(data).some(n => n.startsWith('.restore-')),
+      '下次啟動：有「已完成」標記的不搬回來，舊資料與標記都清掉', out2.slice(-300) + ' | ' + fs.readdirSync(data).join(','));
       fs.rmSync(dir, { recursive: true, force: true });
     }
     // 自動備份：最新一份的雜湊記在索引裡，資料沒變時不必解壓縮舊備份就能略過

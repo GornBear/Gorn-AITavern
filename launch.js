@@ -6,6 +6,13 @@ if (+process.versions.node.split('.')[0] < 22) {
   console.error(`\n  AI 酒館需要 Node.js 22 以上的版本，目前是 ${process.version}。\n  請到 https://nodejs.org/ 安裝 LTS 版（會直接更新原本的版本）。\n`);
   process.exit(1);
 }
+// Node.js 23、25（單數版、已經停止維護）在 Windows 上有已知問題：刪除中文路徑的檔案時會讓程式無聲當掉。見 lib/version.js
+// （AI 酒館.exe 遇到這兩版會改用內附的 Node.js；這裡擋的是用 start.bat 或 npm start 啟動的情況）
+if (require('./lib/version').knownBadNode(process.version)) {
+  console.error(`\n  目前的 Node.js ${process.version} 在 Windows 上有已知問題（可能讓 AI 酒館當掉、資料刪不掉），而且已經停止維護。`
+    + '\n  請到 https://nodejs.org/ 安裝 LTS 版（會直接取代目前的版本）。\n');
+  process.exit(1);
+}
 
 const fs = require('fs');
 const path = require('path');

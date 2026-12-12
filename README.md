@@ -19,7 +19,7 @@
 
 ### Node.js
 
-- 需要 [Node.js](https://nodejs.org/) 22 以上版本（Windows 可執行 `winget install OpenJS.NodeJS.LTS`）。電腦上有安裝時一律優先使用安裝的版本
+- 需要 [Node.js](https://nodejs.org/) 22 以上版本，建議用 LTS 版（Windows 可執行 `winget install OpenJS.NodeJS.LTS`）。電腦上有安裝時一律優先使用安裝的版本。Windows 上不能用 23、25 版（有已知問題，也已經停止維護），`AI 酒館.exe` 遇到時會改用內附的版本
 - **不想安裝也可以**：資料夾裡有內附的 Node.js（`runtime/node.exe`，Releases 下載的分享版都有附）時，`AI 酒館.exe` 找不到已安裝的 Node.js 會詢問要「使用內附版本執行」還是「前往下載 Node.js」，並說明內附版本的限制（不會自動更新安全性修正、防毒軟體可能攔截、`node_modules` 要完整、只支援 64 位元 Windows）；可以勾選記住選擇（存在 `data/launcher.ini`，刪掉就會再詢問）
 - 已經安裝 Node.js 時用不到內附版本，可以在「設定 → 資料 → 內附的 Node.js」按「刪除」省下約 95 MB；要放回來時按「重新建立」（從這台電腦安裝的 Node.js 複製一份，更新電腦上的 Node.js 後也可以用它更新）
 
