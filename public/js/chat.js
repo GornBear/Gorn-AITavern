@@ -596,7 +596,7 @@ async function openChatSettings() {
       h('p', { class: 'muted small-note' }, '取消勾選＝這段對話不使用那本世界書（其他對話不受影響）。')),
     npcBox,
     youBox);
-  openModal(`對話設定：${c.title}`, body, [h('button', { 'data-close': true }, '關閉')], { esc: true });
+  openModal(`對話設定：${c.title}`, body, [h('button', { 'data-close': true }, '關閉')], { esc: true, wide: 'xl' });
   refreshUsage().catch(() => { usage.textContent = ''; });
   loadBooks().catch(() => { bookList.textContent = '無法讀取世界書'; });
 
@@ -2118,7 +2118,7 @@ async function openPreview() {
       r.info.preview_note ? h('p', { class: 'muted small-note' }, r.info.preview_note) : null,
       r.info.overflow > 0 ? h('p', { class: 'key-warning' }, overflowText(r.info)) : null,
       r.messages.map(m => h('div', { class: 'prompt-msg' }, h('div', { class: 'role' }, m.role), h('pre', {}, m.content))));
-    openModal('組裝後的提示詞', body, [h('button', { onclick: closeModal }, '關閉')], { wide: true });
+    openModal('組裝後的提示詞', body, [h('button', { onclick: closeModal }, '關閉')], { wide: true, esc: true, backdrop: true });
   } catch (e) { fail(e); }
 }
 

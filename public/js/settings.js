@@ -552,6 +552,11 @@ async function openSettings() {
     h('fieldset', {}, h('legend', {}, '大世界系統提示詞'),
       h('label', {}, h('span', {}, '大世界對話時，接在主要系統提示後面（{{world}} = 世界名稱，{{user}} 可用）'), f.world_prompt = h('textarea', { rows: 7, value: s.world_prompt })),
       h('p', { class: 'muted small-note' }, '每個世界還可以在「世界設定 → 提示詞」加上自己的規則；各角色卡的系統提示可以在世界設定裡逐一選擇完整套用、不套用或自訂。')),
+    // 預設狀態：角色、世界編輯頁「狀態欄」分頁的「從預設加入」用；編輯器自己有「儲存」，不跟著這一頁的「儲存設定」
+    // 放在兩個系統提示詞的後面（不要夾在同類的設定中間）
+    h('fieldset', {}, h('legend', {}, '預設狀態'),
+      h('p', { class: 'muted small-note' }, '角色、世界編輯頁的「狀態欄」分頁可以從這些預設狀態點選加入（例如心情、好感度、時間、HP）。在這裡新增分類、修改說明（給 AI 看的填寫規則），所有角色共用；已經加到角色卡上的欄位不受影響。'),
+      h('div', { class: 'btns' }, h('button', { type: 'button', onclick: () => openStatusPresetEditor().catch(fail) }, ic('sliders-horizontal', '編輯預設狀態')))),
     h('fieldset', {}, h('legend', {}, '記憶與上下文壓縮'),
       h('p', { class: 'muted small-note' }, '每段對話各自保存劇情摘要與重點，世界的對話也一樣。'),
       h('label', { class: 'check' }, f.mem_on = h('input', { type: 'checkbox', checked: s.memory_enabled }), '把記憶放進提示詞（在聊天紀錄之前）'),
@@ -810,7 +815,7 @@ async function openSettings() {
     updStatus.append(
       h('p', { class: 'update-new' }, `有新版本：v${u.latest}（目前 v${u.current}）`),
       h('div', { class: 'btns' }, h('button', { type: 'button', class: 'success', title: u.url, onclick: () => openLink(u.url) }, ic('download', '前往下載'))),
-      u.notes ? h('details', { class: 'update-notes' }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body mtext', html: formatText(u.notes) })) : null,
+      updateHighlights(u),
       h('p', { class: 'muted small-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
       dataFolderBtn());
   };

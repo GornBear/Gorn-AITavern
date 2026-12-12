@@ -58,10 +58,16 @@ async function openLink(url) {
   window.open(url, '_blank', 'noopener');
 }
 
+/** 畫面下方的提醒：時間到時淡出再移除（「設定 → 外觀」關閉動畫時直接消失） */
 function toast(msg, err, ms) {
   const el = h('div', { class: err ? 'err' : '' }, msg);
   $('#toast').append(el);
-  setTimeout(() => el.remove(), ms || (err ? 6000 : 2500));
+  setTimeout(() => {
+    if (!motionOn()) return el.remove();
+    el.classList.add('out');
+    el.addEventListener('animationend', () => el.remove(), { once: true });
+    setTimeout(() => el.remove(), 800); // 保險：動畫沒有播（例如視窗在背景）也照樣移除
+  }, ms || (err ? 6000 : 2500));
 }
 
 // 把 <think>…</think>、<thinking>…</thinking>（模擬思考）從內容中分離出來
@@ -318,28 +324,31 @@ function formatText(text) {
   return div.innerHTML;
 }
 
-// ---------- 對話框（只能按 ✕、取消或儲存關閉，點外面或滑鼠移出都不會關） ----------
+// ---------- 對話框（只能按 ✕、取消或儲存關閉，點外面或滑鼠移出都不會關；檢視類的視窗例外，見 backdrop） ----------
 /** fixed：固定大小（例如有分頁的編輯器，切換分頁時視窗不會忽大忽小） */
+// backdrop：點視窗外面就關閉（角色卡、世界卡預覽與提示詞檢視；編輯器不行，免得誤點丟掉修改）
 // dirty：回傳「有沒有還沒儲存的修改」的函式。有的話，按 ✕、取消或返回時先問要不要放棄
 // back：按上一頁（滑鼠側鍵、Alt+←）時回到哪個視窗（例如世界書編輯 → 世界書清單）；沒有就關閉視窗
 // esc：可以按 Esc 關閉（檢視類的視窗；編輯器不行，免得誤按丟掉修改）
-let modalDirty = null, modalBack = null, modalEsc = false;
+let modalDirty = null, modalBack = null, modalEsc = false, modalBackdrop = false;
 // 開著視窗時多一筆瀏覽紀錄（網址相同），按上一頁就是用掉這一筆、回到上一層視窗，不會吃掉頁面本身的紀錄
 // （沒有這一筆時，瀏覽紀錄退到最前面就按不動上一頁）
 const MODAL_GUARD = 'tavernModal';
 const pushGuard = () => { if (!history.state?.[MODAL_GUARD]) history.pushState({ [MODAL_GUARD]: true }, '', location.href); };
-function openModal(title, body, buttons = [], { wide, fixed, dirty, back, esc } = {}) {
-  modalDirty = dirty || null; modalBack = back || null; modalEsc = !!esc;
+function openModal(title, body, buttons = [], { wide, fixed, dirty, back, esc, backdrop } = {}) {
+  modalDirty = dirty || null; modalBack = back || null; modalEsc = !!esc; modalBackdrop = !!backdrop;
   $('.modal-box').classList.toggle('fixed-size', !!fixed);
   $('#modalTitle').textContent = title;
   const mb = $('#modalBody'); mb.innerHTML = ''; mb.append(body); mb.scrollTop = 0;
   const mf = $('#modalFoot'); mf.innerHTML = '';
   for (const b of buttons) mf.append(b);
-  $('.modal-box').style.width = wide ? 'min(1100px, 100%)' : '';
+  // wide：true＝1100px（預覽、提示詞檢視）；'xl'＝1600px 且高度拉長（角色／世界編輯、對話設定）
+  $('.modal-box').style.width = wide === 'xl' ? 'min(1600px, 100%)' : wide ? 'min(1100px, 100%)' : '';
+  $('.modal-box').classList.toggle('xl', wide === 'xl');
   $('#modal').hidden = false;
   pushGuard();
 }
-const closeModal = () => { modalDirty = null; modalBack = null; modalEsc = false; $('#modal').hidden = true; };
+const closeModal = () => { modalDirty = null; modalBack = null; modalEsc = false; modalBackdrop = false; $('#modal').hidden = true; };
 /** 有還沒儲存的修改時先確認；回傳 true＝可以離開（沒修改，或選了放棄） */
 async function confirmDiscard() {
   let d = false;
@@ -415,7 +424,13 @@ const fieldMaker = (f, d) => (key, label, rows, hint) => {
   }
   return h('label', {}, ...kids);
 };
-$('#modal').addEventListener('click', e => { if (e.target.closest('[data-close]')) tryCloseModal(); });
+// 點視窗外面（backdrop 的視窗才會關）：按下與放開都要在外面，在視窗裡選文字拖到外面放開不算
+let modalDownOutside = false;
+$('#modal').addEventListener('pointerdown', e => { modalDownOutside = e.target === e.currentTarget; });
+$('#modal').addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) return tryCloseModal();
+  if (modalBackdrop && modalDownOutside && e.target === e.currentTarget) closeModal();
+});
 /**
  * 放大檢視圖片：滾輪以游標位置為中心縮放（1～8 倍）、可以拖曳移動、雙擊切換原尺寸／2.5 倍；
  * 點一下（沒有拖曳）：縮放或移動過就先還原，否則關閉；按 Esc 或上一頁直接關閉。
@@ -971,6 +986,14 @@ function markUpdateDot() {
  * 第一次檢測到某個新版本時跳出的提醒視窗（見 main.js）：版本、更新內容與「前往下載」。
  * 用任何方式關掉（按鈕、Esc、點外面）都記下這個版本（update_notified），之後只顯示小紅點與小提示；再出更新的版本時會再跳一次
  */
+/** 這一版的更新重點：伺服器從 Release 說明抽出的大標題清單＋「完整說明」連結（用預設瀏覽器開 Releases 頁面）；提醒視窗與「設定 → 關於」共用 */
+function updateHighlights(u) {
+  const more = h('p', { class: 'muted small-note' }, '詳細內容請看 ',
+    h('a', { href: u.url, onclick: e => { e.preventDefault(); openLink(u.url); } }, '完整更新說明'), '（GitHub Releases）。');
+  if (!u.highlights?.length) return h('div', { class: 'update-notes' }, more);
+  return h('div', { class: 'update-notes' }, h('div', { class: 'update-notes-title' }, '更新內容：'),
+    h('ul', { class: 'update-highlights' }, u.highlights.map(t => h('li', {}, t))), more);
+}
 function openUpdatePopup(u) {
   const close = () => {
     document.removeEventListener('keydown', onKey, true); ov.remove();
@@ -982,8 +1005,8 @@ function openUpdatePopup(u) {
     h('div', { class: 'crop-box ask-box update-popup', role: 'alertdialog' },
       h('h3', {}, `有新版本：v${u.latest}`),
       h('p', { class: 'ask-note' }, `目前使用的是 v${u.current}。`),
-      // 更新內容是 GitHub Release 的 Markdown：用對話的排版顯示（同一套安全過濾，外部圖片照樣要點一下才載入）
-      u.notes ? h('details', { class: 'update-notes', open: true }, h('summary', {}, '這一版的更新內容'), h('div', { class: 'update-notes-body mtext', html: formatText(u.notes) })) : null,
+      // 只列出這一版的重點標題（純文字），完整說明在 GitHub 的頁面
+      updateHighlights(u),
       h('p', { class: 'ask-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
       dataFolderBtn(),
       h('p', { class: 'ask-note' }, '這個視窗只會出現一次；之後可以到「設定 → 關於」查看（有新版本時會有小紅點）。'),

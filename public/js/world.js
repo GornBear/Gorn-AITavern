@@ -52,7 +52,7 @@ async function openWorldDetail(id) {
     chatButtons({ id: WORLD_PREFIX + id, last_chat: info.last_chat }, closeModal),
     // 匯入 SillyTavern 的群組對話：名字對得上成員的算那位角色說的，其他算旁白
     h('div', { class: 'detail-tokens detail-import' }, importChatBtn(WORLD_PREFIX + id)));
-  openModal(w.name, body, [], { esc: true });
+  openModal(w.name, body, [], { esc: true, wide: true, backdrop: true });
 }
 
 /** 在對話框上方疊一層選單（不會關掉正在編輯的視窗） */
@@ -466,8 +466,8 @@ async function openBigWorldEditor(id, { back } = {}) {
     if (saving) return;
     const data = collect();
     if (!data.name) return toast('請輸入世界名稱', true);
-    const statusErr = statusEd.check();
-    if (statusErr) return toast(statusErr, true);
+    const statusErrs = statusEd.check();
+    if (statusErrs.length) return toastErrors(statusErrs, '（在「狀態欄」分頁）');
     saving = true;
     try {
       const body = { data, cover: cover.url || undefined, remove_cover: cover.remove || undefined };
@@ -513,7 +513,7 @@ async function openBigWorldEditor(id, { back } = {}) {
     h('button', { class: 'success', title: '儲存目前的內容，繼續編輯', onclick: () => save(false) }, '儲存'),
     h('button', { class: 'primary', onclick: () => save(true) }, '儲存並關閉')));
   baseline = snap();
-  openModal(isNew ? '創建世界' : `世界設定：${w.name}`, h('div', {}, tabBar, ...paneEls), foot, { wide: true, fixed: true, back, dirty: () => snap() !== baseline });
+  openModal(isNew ? '創建世界' : `世界設定：${w.name}`, h('div', {}, tabBar, ...paneEls), foot, { wide: 'xl', fixed: true, back, dirty: () => snap() !== baseline });
 }
 
 // 「開始新對話」「繼續對話」兩顆按鈕（首頁卡片與角色詳情共用）
@@ -637,7 +637,7 @@ async function openCharDetail(id, { back } = {}) {
           : h('div', { class: 'detail-intro muted' }, '（還沒有介紹，可以按「編輯角色」填寫）'))),
     chatButtons(info, closeModal),
     cardTokens(d, importChatBtn(id)));
-  openModal(d.name, body, [], { esc: true, back });
+  openModal(d.name, body, [], { esc: true, wide: true, backdrop: true, back });
 }
 
 $('#btnImport').onclick = () => $('#fileImport').click();

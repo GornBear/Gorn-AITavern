@@ -341,16 +341,53 @@ html[data-motion="off"] .sp-row.sp-changed, html[data-motion="off"] .sp-delta { 
 .sp-val.sp-none { flex: none; color: var(--muted); } /* 沒有值的「—」：緊接在冒號後面 */
 /* 角色編輯頁 → 狀態欄：每個欄位一列（名稱｜類型｜最大值｜初始值｜按鈕），下一行是說明 */
 .sf-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.sf-top .sf-tpl { width: auto; min-width: 160px; }
+.sf-top > .grow { flex: 1 1 320px; min-width: 0; }
+.sf-top .sf-presets-btn { margin-left: auto; flex: none; } /* 「編輯預設狀態」：說明文字右邊 */
+/* 從預設加入：分類排成一行可以橫向捲動的標籤（.wi-strip），點一個分類才在下面展開；角色／玩家各一排小按鈕，已經加入的打勾、變暗 */
+.pst-pick { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.pst-label { flex: none; font-size: 14px; }
+.pst-strip { padding-bottom: 4px; }
+.pst-tab { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px 5px 12px; border-radius: 10px; background: var(--panel2); font-size: 14px; white-space: nowrap; }
+/* 名稱＋數量：最少是「三個字的名稱(數量)」的寬度（置左），長短不一時標籤比較整齊 */
+.pst-tab .lab { display: inline-flex; align-items: baseline; justify-content: flex-start; min-width: calc(3em + 1.6em); }
+.pst-tab .t { font-weight: 600; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.pst-tab .n { font-size: 12px; color: var(--muted); } /* 分類名稱(6)：數量緊接在名稱後面 */
+.pst-tab .ic { width: 14px; height: 14px; color: var(--muted); }
+.pst-tab:hover { border-color: var(--accent); }
+.pst-tab.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); }
+.pst-tab.on .ic { color: var(--accent); }
+.pst-cat { display: grid; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--panel2); }
+.pst-cat-head { display: flex; align-items: center; gap: 10px; }
+.pst-cat-head b { color: var(--accent); font-size: 14px; }
+.pst-side { display: flex; align-items: flex-start; gap: 8px; }
+.pst-side-label { flex: none; width: 4.5em; padding-top: 4px; font-size: 12px; color: var(--muted); }
+.pst-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.pst-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px 3px 7px; border-radius: 999px; font-size: 13px; background: var(--bg); }
+.pst-chip:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+.pst-chip .ic { width: 14px; height: 14px; }
+.pst-chip.added { color: var(--muted); border-style: dashed; } /* 已經有同名的欄位：打勾，但還是可以再點一次重複加入 */
+.pst-chip.added .ic { color: var(--accent); }
+/* 預設狀態編輯器：疊在視窗上面；左邊分類清單、右邊欄位 */
+.crop-box.pst-box { width: min(1200px, 100%); height: min(90vh, 900px); display: flex; flex-direction: column; gap: 10px; justify-items: stretch; }
+.pst-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 200px 1fr; gap: 14px; }
+.pst-cats { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; min-height: 0; }
+.pst-cat-btn { display: flex; gap: 6px; text-align: left; padding: 7px 10px; }
+.pst-cat-btn.on { border-color: var(--accent); color: var(--accent); }
+.pst-cats > .small { align-self: flex-start; margin-top: 4px; }
+.pst-pane { overflow-y: auto; min-height: 0; padding-right: 4px; display: grid; gap: 10px; align-content: start; }
+.pst-pane-head { display: flex; align-items: flex-end; gap: 10px; }
+.pst-foot { display: flex; gap: 8px; align-items: center; }
+.pst-foot .grow { flex: 1; }
+@media (max-width: 640px) { .pst-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } .pst-cats { flex-direction: row; flex-wrap: wrap; max-height: 30vh; } }
 .sf-row { display: grid; gap: 5px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); }
 .sf-row input, .sf-row select { padding: 3px 8px; font-size: 14px; }
 .sf-main { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.sf-main .sf-name { flex: 0 1 300px; width: auto; min-width: 100px; font-weight: 600; } /* 固定寬度：類型選單在每一列都同一個位置 */
+.sf-main .sf-name { flex: 0 1 150px; width: auto; min-width: 90px; font-weight: 600; } /* 固定寬度：類型選單在每一列都同一個位置 */
 .sf-main select { flex: none; width: 76px; }
 /* 「最大」「初始」：小字標籤＋輸入框（.form label 預設是上下排，這裡改成同一行） */
 .form .sf-lab, .sf-lab { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .sf-lab > span { white-space: nowrap; }
-.sf-lab.sf-init { flex: 0 1 230px; min-width: 110px; } /* 文字的初始值 */
+.sf-lab.sf-init { flex: 1 1 230px; min-width: 110px; } /* 文字的初始值：拉寬到右邊的按鈕 */
 .sf-lab.sf-num { flex: 0 0 104px; min-width: 0; } /* 數值的初始、最大：固定的小寬度 */
 .sf-lab input { min-width: 0; }
 .sf-btns { display: flex; gap: 0; margin-left: auto; }
@@ -589,6 +626,9 @@ q { quotes: none; }
 /* 固定大小的對話框（角色編輯器）：高度固定，內容超過時在裡面捲動 */
 .modal-box.fixed-size { height: min(92vh, 980px); }
 .modal-box.fixed-size .modal-body { flex: 1; min-height: 0; scrollbar-gutter: stable; }
+/* 大尺寸（角色／世界編輯、對話設定）：寬度在 core.js 設定，底部往下多延伸一些 */
+.modal-box.xl { max-height: calc(100vh - 32px); }
+.modal-box.xl.fixed-size { height: min(calc(100vh - 32px), 1080px); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .modal-head h2 { margin: 0; font-size: 18px; }
 .modal-body { padding: 16px; overflow-y: auto; }
@@ -951,6 +991,8 @@ html[data-motion="off"] details::details-content { transition: none; }
 #toast { position: fixed; bottom: calc(var(--tabbar-h) + 16px); left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; z-index: 100; pointer-events: none; }
 #toast div { background: var(--panel2); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; white-space: pre-line; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
 #toast div.err { border-color: var(--danger); color: #ffb3b3; }
+#toast div.out { animation: toast-out .4s ease forwards; } /* 淡出：動畫關閉時 core.js 的 toast 直接移除，不加這個 class */
+@keyframes toast-out { to { opacity: 0; transform: translateY(6px); } }
 
 .only-mobile { display: none !important; }
 /* 狀態欄蓋在訊息區上（中等寬度的視窗）：左邊的對話清單 270px、狀態欄 288px 都佔掉之後，訊息區會窄到放不下（輸入區、對話框都被擠壞），
@@ -1015,8 +1057,10 @@ html[data-motion="off"] details::details-content { transition: none; }
 /* 第一次檢測到新版本時的提醒視窗：更新內容比較長，比一般的確認框寬一點；內容靠左撐滿（.crop-box 預設置中） */
 .update-popup { width: min(520px, 100%); justify-items: stretch; }
 .update-popup .update-notes { margin: 0; }
-.update-notes summary { cursor: pointer; }
-.update-notes-body { white-space: pre-wrap; max-height: 240px; overflow: auto; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+/* 這一版的更新重點：大標題清單＋完整說明的連結 */
+.update-notes-title { font-weight: 600; margin-bottom: 4px; }
+.update-highlights { margin: 0 0 6px; padding-left: 1.4em; display: grid; gap: 2px; max-height: 240px; overflow: auto; line-height: 1.6; }
+.update-notes a { color: var(--accent); }
 .about-links { margin: 0; padding-left: 20px; line-height: 1.9; }
 
 /* ===== 外觀：古卷軸（羊皮紙／牛皮紙）主題（data-bg="paper"） =====

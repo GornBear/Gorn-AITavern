@@ -10,14 +10,14 @@ const png = require('./lib/png');
 const { normalizeCard, normalizeBook, toV2, toV3, cardOpenings, isPlainOpening, EXPR_KEY } = require('./lib/cards');
 const expr = require('./lib/expressions');
 const { statusDefOf, hasStatusFields, initialStatus, currentStatus, applyReplyStatus, swipeStatus, cleanStatusDef, statusNote, cleanManualEdit, applyManualStatus,
-  worldDefOf, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags } = require('./lib/status');
+  worldDefOf, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags, STATUS_PRESETS, cleanPresets } = require('./lib/status');
 const { isNewerVersion } = require('./lib/version');
 const { buildPrompt, buildWorldPrompt, substitute, estimateTokens, memoryCutIndex, npcLabel, LANGUAGES, languageNote } = require('./lib/prompt');
 const memlib = require('./lib/memory');
 const { streamChat, listModels, isSelfHosted } = require('./lib/providers');
 const { NARRATOR, DIRECTOR_MAX_TOKENS, DIRECTOR_TEMPERATURE, cleanSpeakerText, playRound, restorePresent } = require('./lib/turns');
 const backup = require('./lib/backup');
-const { stripThink, timeStamp, saveToDownloads, saveStreamToDownloads } = require('./lib/util');
+const { stripThink, timeStamp, saveToDownloads, saveStreamToDownloads, releaseHighlights } = require('./lib/util');
 const zlib = require('zlib');
 const { spawn } = require('child_process');
 const { Readable } = require('stream');
@@ -1344,7 +1344,8 @@ async function checkUpdate(force) {
     if (!/^\d+\.\d+/.test(latest)) throw new Error('讀不懂最新版本的版本號');
     // 連結只接受 GitHub 上這個儲存庫的頁面（回應被竄改時不會帶你到別的網站）
     const url = typeof rel.html_url === 'string' && rel.html_url.startsWith(`https://github.com/${UPDATE_REPO}/`) ? rel.html_url : RELEASES_PAGE;
-    const data = { ...base, latest, newer: isNewerVersion(latest, APP_VERSION), url, name: String(rel.name || ''), notes: String(rel.body || '').slice(0, 6000), published: rel.published_at || null };
+    // highlights：只取 Release 說明裡「這一版的重點」的大標題（整篇說明有下載方式等其他段落，放進提醒視窗太長）；完整說明在 url 的頁面
+    const data = { ...base, latest, newer: isNewerVersion(latest, APP_VERSION), url, name: String(rel.name || ''), highlights: releaseHighlights(rel.body), published: rel.published_at || null };
     updateCache = { at: Date.now(), data };
     return data;
   } catch (e) {
@@ -1407,6 +1408,11 @@ route('PUT', '/api/settings', async (req, res) => {
   checkRanges(patch);
   checkShapes(patch);
   guardApiUrl(req, patch);
+  // 預設狀態：null＝還原成內建的；其他照角色卡欄位的規則整理（和內建相同時 settings.json 不另外存）
+  if ('status_presets' in patch) {
+    if (patch.status_presets !== null && !Array.isArray(patch.status_presets)) throw Object.assign(new Error('預設狀態（status_presets）要是分類的清單'), { status: 400 });
+    patch.status_presets = patch.status_presets === null ? structuredClone(STATUS_PRESETS) : cleanPresets(patch.status_presets);
+  }
   if ('reply_language' in patch && patch.reply_language !== 'custom' && !Object.hasOwn(LANGUAGES, patch.reply_language)) throw Object.assign(new Error('未知的對話語言'), { status: 400 });
   if ('language_custom' in patch && (typeof patch.language_custom !== 'string' || patch.language_custom.length > 4000)) throw Object.assign(new Error('自訂的語言提醒要是文字，最多 4000 字'), { status: 400 });
   const saved = store.saveSettings(patch);

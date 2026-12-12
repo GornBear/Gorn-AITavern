@@ -83,7 +83,7 @@ function entriesEditor(book) {
     const paintBadges = () => paintChip(e);
     const bind = (el, key, conv = v => v) => { el.addEventListener('input', () => { e[key] = conv(el.type === 'checkbox' ? el.checked : el.value); paintBadges(); }); el.addEventListener('change', () => { e[key] = conv(el.type === 'checkbox' ? el.checked : el.value); paintBadges(); }); return el; };
     const toList = v => v.split(/[,，]/).map(s => s.trim()).filter(Boolean);
-    const content = bind(h('textarea', { rows: 5, value: e.content }), 'content');
+    const content = bind(h('textarea', { rows: 13, value: e.content }), 'content'); // 原本 5 行太短，拉長到約 2.3～2.4 倍
     // token 數；關鍵字條目比這本書的預算還長時提醒（觸發了也不會被插入）
     const tok = h('div', { class: 'tok' });
     const paintTok = () => {
@@ -308,49 +308,114 @@ async function openWorldEditor(id) {
 // 欄位定義存在角色卡 extensions.ai_tavern_status（server 的 lib/status.js 會再整理一次）
 const STATUS_EXT = 'ai_tavern_status';
 const STATUS_LIMITS = { fields: 12, name: 20, hint: 200, initial: 200 }; // 和 lib/status.js 相同
-// 預設範本：套用後就是一般欄位，可以再改，不會再跟範本連動
-const STATUS_TEMPLATES = [
-  { id: 'daily', name: '戀愛／日常', char: [
-    { name: '心情', type: 'text', hint: '一兩個詞描述當下情緒', initial: '平靜' },
-    { name: '好感度', type: 'number', max: 100, hint: '對 {{user}} 的好感，0～100，依互動合理變化，每次變化不超過 5', initial: '30' },
-    { name: '服裝', type: 'text', hint: '目前的穿著，簡短描述', initial: '' },
-    { name: '位置', type: 'text', hint: '目前所在的地點', initial: '' },
-    { name: '內心想法', type: 'text', hint: '此刻沒說出口的想法，一句話', initial: '' }], user: [] },
-  { id: 'rpg', name: '冒險／RPG', char: [
-    { name: 'HP', type: 'number', max: 100, hint: '生命值，受傷減少、治療恢復', initial: '100' },
-    { name: 'MP', type: 'number', max: 100, hint: '魔力，使用法術時減少、休息恢復', initial: '100' },
-    { name: '狀態異常', type: 'text', hint: '中毒、疲勞等；沒有就寫「無」', initial: '無' },
-    { name: '裝備', type: 'text', hint: '目前的武器與防具', initial: '' }], user: [
-    { name: 'HP', type: 'number', max: 100, hint: '{{user}} 的生命值，受傷減少、治療恢復', initial: '100' },
-    { name: 'MP', type: 'number', max: 100, hint: '{{user}} 的魔力，使用法術時減少、休息恢復', initial: '100' },
-    { name: '持有金錢', type: 'number', hint: '金幣數量，買賣時增減', initial: '100' },
-    { name: '物品', type: 'text', hint: '身上的重要物品，用頓號分隔', initial: '' }] },
-  { id: 'simple', name: '簡易', char: [
-    { name: '心情', type: 'text', hint: '一兩個詞描述當下情緒', initial: '平靜' },
-    { name: '位置', type: 'text', hint: '目前所在的地點', initial: '' }], user: [] },
-  { id: 'blank', name: '空白', char: [], user: [] },
-];
+const PRESET_LIMITS = { cats: 20, name: 20 }; // 和 lib/status.js 相同
+/** 預設狀態（設定 status_presets：伺服器沒改過時給內建的）；還沒讀過設定就先讀一次 */
+async function statusPresets() {
+  if (!state.settings) state.settings = (await api('GET', '/api/settings')).settings;
+  return state.settings.status_presets || [];
+}
+/** 欄位名稱的檢查（存檔前）：回傳所有問題的錯誤訊息（沒有問題是空陣列）。where：錯誤訊息前面加上是哪個分類（預設狀態編輯器用） */
+function statusListErrors(lists, where = '') {
+  const out = [];
+  for (const [k, label] of [['char_fields', '角色的狀態'], ['user_fields', '玩家的狀態']]) {
+    const names = lists[k].map(f => String(f.name || '').trim());
+    if (names.some(n => !n)) out.push(`${where}「${label}」有欄位沒有名稱`);
+    for (const bad of new Set(names.filter(n => /[:：[\]]/.test(n)))) out.push(`${where}欄位名稱「${bad}」不能有冒號或方括號`);
+    for (const dup of new Set(names.filter((n, i) => n && names.indexOf(n) !== i))) out.push(`${where}「${label}」有多個欄位都叫「${dup}」`);
+  }
+  return out;
+}
+/** 一次顯示多則錯誤提醒（最多 max 則，其餘合併成一則「還有 N 個問題」）；suffix：每則後面加上的說明 */
+function toastErrors(errs, suffix = '', max = 5) {
+  for (const e of errs.slice(0, max)) toast(e + suffix, true);
+  if (errs.length > max) toast(`還有 ${errs.length - max} 個問題，修正上面的之後再儲存一次就會顯示`, true);
+}
 /**
  * 狀態欄位編輯器。lists = { char_fields: [...], user_fields: [...] }（直接修改這個物件）。world：大世界用（角色欄位所有成員共用）。
+ * preset：預設狀態編輯器裡用（只有欄位清單，沒有「從預設加入」與 token 數）。
  * 回傳 { el, check }：check() 在存檔前檢查名稱，有問題回傳錯誤訊息
  */
-function statusFieldsEditor(lists, { world = false } = {}) {
+function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
   const charTitle = world ? '每位角色的狀態（所有角色共用這些欄位）' : '角色的狀態';
   const wrap = h('div', { class: 'form' });
   // 新欄位的 key：f1、f2…／u1、u2…（避開已經用過的）。key 不會跟著名稱變，改名後已存的數值照樣對得上
   const newKey = (list, prefix) => { let n = 1; while (list.some(f => f.key === prefix + n)) n++; return prefix + n; };
-  const tplSel = h('select', { class: 'sf-tpl' }, h('option', { value: '' }, '套用範本…'), STATUS_TEMPLATES.map(t => h('option', { value: t.id }, t.name)));
-  tplSel.onchange = async () => {
-    const t = STATUS_TEMPLATES.find(x => x.id === tplSel.value);
-    tplSel.value = '';
-    if (!t) return;
-    if ((lists.char_fields.length || lists.user_fields.length) && !await askConfirm(`套用範本「${t.name}」？\n目前的狀態欄位會被取代。`, { okText: '取代' })) return;
-    for (const [k, src, prefix] of [['char_fields', t.char, 'f'], ['user_fields', t.user, 'u']]) {
-      lists[k] = [];
-      for (const f of src) lists[k].push({ ...structuredClone(f), key: newKey(lists[k], prefix) });
-    }
-    render();
+  const SIDES = [['char_fields', world ? '每位角色' : '角色', 'f'], ['user_fields', '玩家', 'u']];
+
+  // ---- 從預設加入：點一個狀態就加一個；「全部加入」把整個分類還沒有的加進去（角色的加到角色、玩家的加到玩家），不會取代原本的欄位 ----
+  // 分類排成一行可以橫向捲動的標籤（和世界書條目一樣），點一個分類才在下面展開它的狀態；再點一次收起來
+  // 打勾＝下方已經有「同名」的欄位（用名稱比對，改名時馬上更新）；打勾的狀態仍然可以再點一次重複加入（名稱自動加上編號）
+  let presets = [], openCat = null; // 展開中的分類 id（null＝都收起來）
+  const hasName = (k, name) => lists[k].some(x => String(x.name || '').trim() === name);
+  /** 不和現有欄位同名的名稱：心情 → 心情2、心情3…（最多 20 字） */
+  const freeName = (k, name) => {
+    if (!hasName(k, name)) return name;
+    for (let n = 2; ; n++) { const c = name.slice(0, STATUS_LIMITS.name - String(n).length) + n; if (!hasName(k, c)) return c; }
   };
+  // dup：已經有同名欄位時照樣加入（改用 freeName）；沒有 dup 時同名的略過
+  const addPreset = (k, prefix, f, dup = false) => {
+    const list = lists[k];
+    if (list.length >= STATUS_LIMITS.fields || (!dup && hasName(k, f.name))) return false;
+    const { key: _key, ...rest } = structuredClone(f);
+    list.push({ ...rest, name: freeName(k, f.name), key: newKey(list, prefix) });
+    return true;
+  };
+  const strip = h('div', { class: 'wi-strip pst-strip', role: 'tablist' });
+  const catBox = h('div', { class: 'pst-open' });
+  // 滑鼠滾輪在分類列上：改成左右捲動（和世界書條目相同）
+  strip.addEventListener('wheel', ev => {
+    if (strip.scrollWidth <= strip.clientWidth || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
+    strip.scrollLeft += ev.deltaY; ev.preventDefault();
+  }, { passive: false });
+  const kindText = f => (f.type === 'number' ? (f.max ? `數值，最大 ${f.max}` : '數值') : '文字') + (f.initial !== '' && f.initial != null ? `，初始「${f.initial}」` : '');
+  const countOf = cat => SIDES.reduce((n, [k]) => n + cat[k].length, 0);
+  const addedOf = cat => SIDES.reduce((n, [k]) => n + cat[k].filter(f => hasName(k, f.name)).length, 0);
+  function paintPick() {
+    if (!presets.some(c => c.id === openCat)) openCat = null; // 編輯預設後分類不見了：收起來
+    const keep = strip.scrollLeft;
+    strip.replaceChildren(...(presets.length ? presets.map(cat => {
+      const on = cat.id === openCat, n = countOf(cat);
+      return h('button', { type: 'button', class: 'pst-tab' + (on ? ' on' : ''), role: 'tab', 'aria-selected': String(on), 'aria-expanded': String(on),
+        title: on ? '再點一次收起來' : '展開這個分類的狀態',
+        onclick: () => { openCat = on ? null : cat.id; paintPick(); } },
+        h('span', { class: 'lab' }, h('span', { class: 't' }, cat.name), h('span', { class: 'n' }, `(${n})`)), icon(on ? 'chevron-up' : 'chevron-down'));
+    }) : [h('span', { class: 'muted wi-none' }, '還沒有預設狀態。按右上角的「編輯預設狀態」新增。')]));
+    strip.scrollLeft = keep; // 重畫後維持原本的捲動位置
+    const cat = presets.find(c => c.id === openCat);
+    catBox.hidden = !cat;
+    if (!cat) return catBox.replaceChildren();
+    catBox.replaceChildren(...[cat].map(cat => {
+      const left = countOf(cat) - addedOf(cat);
+      const sides = SIDES.filter(([k]) => cat[k].length).map(([k, label, prefix]) => {
+        const full = lists[k].length >= STATUS_LIMITS.fields;
+        return h('div', { class: 'pst-side' }, h('span', { class: 'pst-side-label' }, label),
+          h('div', { class: 'pst-chips' }, cat[k].map(f => {
+            const has = hasName(k, f.name);
+            return h('button', { type: 'button', class: 'pst-chip' + (has ? ' added' : ''), disabled: full, 'aria-pressed': String(has),
+              title: full ? `最多 ${STATUS_LIMITS.fields} 個欄位`
+                : (has ? `已經有同名的欄位；再點一次會再加入一個，名稱是「${freeName(k, f.name)}」` : `加入「${label}」：${f.name}`) + `（${kindText(f)}）` + (f.hint ? `\n${f.hint}` : ''),
+              onclick: () => { if (addPreset(k, prefix, f, true)) render(); } }, icon(has ? 'check' : 'plus'), h('span', {}, f.name));
+          })));
+      });
+      return h('div', { class: 'pst-cat' },
+        h('div', { class: 'pst-cat-head' }, h('b', {}, cat.name),
+          h('button', { type: 'button', class: 'small', disabled: !left, title: left ? '把這個分類還沒加入的狀態全部加入' : '這個分類的狀態都已經加入了',
+            onclick: () => {
+              let added = 0, skipped = 0;
+              for (const [k, , prefix] of SIDES) for (const f of cat[k]) {
+                if (hasName(k, f.name)) continue;
+                if (addPreset(k, prefix, f)) added++; else skipped++;
+              }
+              render();
+              toast(`已加入 ${added} 個狀態` + (skipped ? `；有 ${skipped} 個因為超過 ${STATUS_LIMITS.fields} 個欄位的上限沒有加入` : ''));
+            } }, ic('plus', '全部加入'))),
+        sides.length ? sides : h('p', { class: 'muted small-note' }, '（這個分類還沒有狀態）'));
+    }));
+  }
+  const editPresetsBtn = h('button', { type: 'button', class: 'small sf-presets-btn', title: '新增、修改「從預設加入」裡的分類與狀態（所有角色共用）',
+    onclick: () => openStatusPresetEditor({ onSaved: p => { presets = p; paintPick(); } }).catch(fail) }, ic('sliders-horizontal', '編輯預設狀態'));
+  if (!preset) statusPresets().then(p => { presets = p; paintPick(); }).catch(() => {});
+
   const body = h('div', { class: 'form' });
   function listEditor(k, title, prefix, emptyText) {
     const list = lists[k];
@@ -358,7 +423,11 @@ function statusFieldsEditor(lists, { world = false } = {}) {
       const num = f.type === 'number';
       const inp = (prop, attrs) => {
         const el = h('input', { value: f[prop] ?? '', ...attrs });
-        el.oninput = () => { f[prop] = prop === 'max' ? (el.value === '' ? '' : Number(el.value)) : el.value; updTok(); }; // 初始值一律存文字
+        el.oninput = () => {
+          f[prop] = prop === 'max' ? (el.value === '' ? '' : Number(el.value)) : el.value; // 初始值一律存文字
+          if (prop === 'name' && !preset) paintPick(); // 改名：預設狀態的打勾跟著同名的欄位更新
+          updTok();
+        };
         return el;
       };
       const type = h('select', { title: '類型' }, h('option', { value: 'text' }, '文字'), h('option', { value: 'number' }, '數值'));
@@ -389,12 +458,13 @@ function statusFieldsEditor(lists, { world = false } = {}) {
     const a = listEditor('char_fields', charTitle, 'f', '沒有角色狀態欄位。'), b = listEditor('user_fields', '玩家的狀態', 'u', '沒有玩家狀態欄位。');
     a.classList.add('sf-list-char_fields'); b.classList.add('sf-list-user_fields');
     body.replaceChildren(a, b);
-    updTok();
+    if (!preset) { paintPick(); updTok(); }
   }
   // 送給 AI 的狀態欄說明大約多少 token（說明文字由伺服器產生：lib/status.js 的 statusNote；打字時等一下再問）
   const tok = h('div', { class: 'tok' });
   let tokTimer = null, tokSeq = 0;
   function updTok() {
+    if (preset) return;
     clearTimeout(tokTimer);
     tokTimer = setTimeout(async () => {
       const seq = ++tokSeq;
@@ -405,24 +475,111 @@ function statusFieldsEditor(lists, { world = false } = {}) {
     }, 400);
   }
   render();
-  wrap.append(
-    h('p', { class: 'muted small-note' }, world
-      ? '對話頁右側的狀態欄會顯示這些欄位：每位角色各自一份「角色的狀態」，玩家的狀態只有一份。角色發言時只更新自己的狀態，旁白可以一次更新好幾位；你也可以在面板上手動修改。表情圖用各角色卡自己的。'
-      : '對話頁右側的狀態欄會顯示這些欄位。AI 每次回覆時會依照「說明」更新數值，你也可以在面板上手動修改。數值欄位填了最大值時會畫進度條。'),
-    h('div', { class: 'sf-top' }, tplSel, h('span', { class: 'muted small-note' }, '套用後可以再修改，不會再跟範本連動。')),
+  if (preset) wrap.append(body);
+  else wrap.append(
+    h('div', { class: 'sf-top' },
+      h('p', { class: 'muted small-note grow' }, world
+        ? '對話頁右側的狀態欄會顯示這些欄位：每位角色各自一份「角色的狀態」，玩家的狀態只有一份。角色發言時只更新自己的狀態，旁白可以一次更新好幾位；你也可以在面板上手動修改。表情圖用各角色卡自己的。'
+        : '對話頁右側的狀態欄會顯示這些欄位。AI 每次回覆時會依照「說明」更新數值，你也可以在面板上手動修改。數值欄位填了最大值時會畫進度條。'),
+      editPresetsBtn),
+    h('div', { class: 'pst-pick' },
+      h('div', { class: 'sf-top' }, h('b', { class: 'pst-label' }, '從預設加入'),
+        h('span', { class: 'muted small-note' }, '點分類展開，可選擇預設狀態加入下方。點選「全部加入」可加入整個分類，已經有同名欄位的會略過，不會取代原本的欄位。加入後也可以再修改。')),
+      strip, catBox),
     body, tok);
-  const check = () => {
-    for (const [k, label] of [['char_fields', '角色的狀態'], ['user_fields', '玩家的狀態']]) {
-      const names = lists[k].map(f => String(f.name || '').trim());
-      if (names.some(n => !n)) return `「${label}」有欄位沒有名稱`;
-      const bad = names.find(n => /[:：[\]]/.test(n));
-      if (bad) return `欄位名稱「${bad}」不能有冒號或方括號`;
-      const dup = names.find((n, i) => names.indexOf(n) !== i);
-      if (dup) return `「${label}」有兩個欄位都叫「${dup}」`;
-    }
-    return null;
+  return { el: wrap, check: () => statusListErrors(lists) }; // 所有問題的錯誤訊息（空陣列＝沒問題）
+}
+
+/**
+ * 預設狀態編輯器：疊在目前的視窗上面（不會關掉正在編輯的角色、世界或設定頁），按「儲存」直接存進設定。
+ * 左邊是分類清單，右邊編輯選到的分類（欄位編輯和角色卡的狀態欄相同）。onSaved(新的預設狀態)：存好之後呼叫
+ */
+async function openStatusPresetEditor({ onSaved } = {}) {
+  const cats = structuredClone(await statusPresets());
+  const baseline = JSON.stringify(cats);
+  let cur = 0;
+  const catList = h('div', { class: 'pst-cats' });
+  const pane = h('div', { class: 'pst-pane' });
+  const addCat = () => {
+    if (cats.length >= PRESET_LIMITS.cats) return toast(`最多 ${PRESET_LIMITS.cats} 個分類`, true);
+    cats.push({ id: '', name: '新分類', char_fields: [], user_fields: [] });
+    cur = cats.length - 1; paint();
+    pane.querySelector('.pst-cat-name')?.select();
   };
-  return { el: wrap, check };
+  const paintList = () => catList.replaceChildren(
+    ...cats.map((c, i) => h('button', { type: 'button', class: 'pst-cat-btn' + (i === cur ? ' on' : ''), onclick: () => { cur = i; paint(); } },
+      h('span', { class: 'grow' }, c.name.trim() || '（未命名）'), h('span', { class: 'muted' }, String(c.char_fields.length + c.user_fields.length)))),
+    h('button', { type: 'button', class: 'small', disabled: cats.length >= PRESET_LIMITS.cats, onclick: addCat }, ic('plus', '新增分類')));
+  function paint() {
+    paintList();
+    const c = cats[cur];
+    if (!c) return pane.replaceChildren(h('p', { class: 'muted' }, '還沒有分類。按左邊的「新增分類」開始。'));
+    const name = h('input', { type: 'text', class: 'pst-cat-name', value: c.name, maxlength: PRESET_LIMITS.name, placeholder: '分類名稱（必填）' });
+    name.oninput = () => { c.name = name.value; paintList(); };
+    const move = dir => { const j = cur + dir; [cats[cur], cats[j]] = [cats[j], cats[cur]]; cur = j; paint(); };
+    const ed = statusFieldsEditor(c, { preset: true });
+    // 欄位數量顯示在左邊清單：新增、刪除欄位時更新
+    ed.el.addEventListener('click', () => setTimeout(paintList));
+    pane.replaceChildren(
+      h('div', { class: 'pst-pane-head' },
+        h('label', { class: 'grow' }, h('span', {}, '分類名稱'), name),
+        h('div', { class: 'sf-btns' },
+          h('button', { type: 'button', class: 'icon', title: '上移', disabled: cur === 0, onclick: () => move(-1) }, icon('chevron-up')),
+          h('button', { type: 'button', class: 'icon', title: '下移', disabled: cur === cats.length - 1, onclick: () => move(1) }, icon('chevron-down')),
+          h('button', { type: 'button', class: 'icon', title: '刪除這個分類', onclick: async () => {
+            if ((c.char_fields.length || c.user_fields.length) && !await askConfirm(`刪除分類「${c.name.trim() || '（未命名）'}」？\n裡面的 ${c.char_fields.length + c.user_fields.length} 個狀態會一起刪除（按「儲存」才會生效）。`, { okText: '刪除', danger: true })) return;
+            cats.splice(cur, 1); cur = Math.max(0, Math.min(cur, cats.length - 1)); paint();
+          } }, icon('trash-2')))),
+      h('p', { class: 'muted small-note' }, '角色的狀態會加到角色那邊，玩家的狀態會加到玩家那邊。「說明」是給 AI 看的填寫規則，寫得越具體（範圍、什麼時候變、一次變多少），AI 越不容易亂填；玩家的狀態送出時會自動標註是 {{user}} 的，說明不用寫主詞。'),
+      ed.el);
+  }
+  const close = async () => {
+    if (JSON.stringify(cats) !== baseline && !await askConfirm('放棄還沒儲存的修改？', { okText: '放棄修改', cancelText: '繼續編輯', danger: true })) return;
+    ov.remove();
+  };
+  const save = async () => {
+    // 所有問題一次列出（每則一個提醒），並切到第一個有問題的分類
+    const errs = new Set();
+    let first = -1;
+    cats.forEach((c, i) => {
+      const e = c.name.trim() ? statusListErrors(c, `分類「${c.name.trim()}」：`) : ['有分類沒有名稱'];
+      if (e.length && first < 0) first = i;
+      for (const x of e) errs.add(x);
+    });
+    const names = cats.map(c => c.name.trim());
+    for (const dup of new Set(names.filter((n, i) => n && names.indexOf(n) !== i))) errs.add(`有多個分類都叫「${dup}」`);
+    if (errs.size) {
+      if (first >= 0) { cur = first; paint(); }
+      return toastErrors([...errs]);
+    }
+    try {
+      const r = await api('PUT', '/api/settings', { status_presets: cats });
+      state.settings = r.settings;
+      ov.remove();
+      toast('預設狀態已儲存');
+      onSaved?.(r.settings.status_presets);
+    } catch (e) { fail(e); }
+  };
+  const restore = async () => {
+    if (!await askConfirm('把預設狀態還原成程式內建的內容？\n你新增或修改過的分類與狀態都會被取代（按「儲存」才會生效；已經加到角色卡上的欄位不受影響）。', { okText: '還原' })) return;
+    try {
+      const d = await api('GET', '/api/settings/defaults');
+      cats.splice(0, cats.length, ...structuredClone(d.status_presets || []));
+      cur = 0; paint();
+    } catch (e) { fail(e); }
+  };
+  const ov = h('div', { class: 'crop-overlay' },
+    h('div', { class: 'crop-box pst-box' },
+      h('div', { class: 'pick-head' }, h('h3', {}, '編輯預設狀態'), h('button', { class: 'icon', title: '關閉', onclick: close }, icon('x'))),
+      h('p', { class: 'muted small-note' }, '這裡的分類與狀態會出現在角色、世界編輯頁「狀態欄」分頁的「從預設加入」，所有角色共用。修改這裡不會改到已經加到角色卡上的欄位。'),
+      h('div', { class: 'pst-body' }, catList, pane),
+      h('div', { class: 'pst-foot' },
+        h('button', { type: 'button', onclick: restore }, ic('list-restart', '還原內建預設')),
+        h('span', { class: 'grow' }),
+        h('button', { type: 'button', onclick: close }, '取消'),
+        h('button', { type: 'button', class: 'primary', onclick: save }, '儲存'))));
+  paint();
+  document.body.append(ov);
 }
 
 // ===================== 表情圖編輯（角色編輯頁「表情圖」分頁） =====================
@@ -733,8 +890,8 @@ async function openCharEditor(ch, { back } = {}) {
     for (const k of ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator_notes', 'system_prompt', 'post_history_instructions', 'creator', 'character_version']) d[k] = f[k].value;
     d.name = d.name.trim();
     if (!d.name) return toast('請輸入角色名稱', true);
-    const statusErr = statusEd.check();
-    if (statusErr) return toast(statusErr + '（在「狀態欄」分頁）', true);
+    const statusErrs = statusEd.check();
+    if (statusErrs.length) return toastErrors(statusErrs, '（在「狀態欄」分頁）');
     d.tags = f.tags.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const bs = cleanBlocks();
     d.alternate_greetings = bs.slice(1).map(flatten);
@@ -807,6 +964,6 @@ async function openCharEditor(ch, { back } = {}) {
   const snap = () => JSON.stringify([TEXT_KEYS.map(k => f[k].value), blocks, book, worldSel.value, img.cover, img.avatar, img.removeAvatar, statusLists, exprState.default]);
   let baseline = snap();
   markSaved = () => { baseline = snap(); };
-  openModal(isNew ? '建立新角色' : `角色設定：${ch.data.name}`, h('div', {}, tabBar, ...panes), foot, { wide: true, fixed: true, back, dirty: () => snap() !== baseline });
+  openModal(isNew ? '建立新角色' : `角色設定：${ch.data.name}`, h('div', {}, tabBar, ...panes), foot, { wide: 'xl', fixed: true, back, dirty: () => snap() !== baseline });
 }
 

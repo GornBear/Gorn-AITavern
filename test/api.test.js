@@ -1471,7 +1471,23 @@ function rawReq(method, url, headers = {}, body) {
   {
     const ver = JSON.parse(fs.readFileSync(path.join(PROJ, 'package.json'), 'utf8')).version;
     r = await j('GET', '/api/update-check?force=1');
-    ok(r.status === 200 && r.data.current === ver && r.data.latest === '99.0.0' && r.data.newer === true && r.data.notes.includes('更新內容'), '檢查更新：讀到最新版本並和目前的比較', JSON.stringify(r.data).slice(0, 200));
+    ok(r.status === 200 && r.data.current === ver && r.data.latest === '99.0.0' && r.data.newer === true, '檢查更新：讀到最新版本並和目前的比較', JSON.stringify(r.data).slice(0, 200));
+    // 更新提醒只顯示「這一版的重點」的大標題：下載表格、細項、詳細說明都不放
+    ok(JSON.stringify(r.data.highlights) === JSON.stringify(['UI 改動與優化', '加入預設狀態編輯功能']) && !('notes' in r.data),
+      '檢查更新：只回傳「這一版的重點」的大標題（不是整篇 Release 說明）', JSON.stringify(r.data.highlights));
+    {
+      const { releaseHighlights } = require(path.join(PROJ, 'lib/util.js'));
+      // 舊的寫法（v2.1.x）：每個重點是一行粗體標題，下面接細項
+      const old = '### 下載\n- 不要這個\n\n### 這一版的重點\n\n**匯出時自己選存檔位置**\n- 細項一\n- 細項二\n\n**世界卡**\n- 細項\n\n完整說明請看 [README](https://x)。';
+      ok(JSON.stringify(releaseHighlights(old)) === '["匯出時自己選存檔位置","世界卡"]', '更新重點：舊的寫法取粗體標題，細項不取', JSON.stringify(releaseHighlights(old)));
+      ok(JSON.stringify(releaseHighlights('## 更新內容\n- 測試')) === '[]' && JSON.stringify(releaseHighlights(null)) === '[]',
+        '更新重點：沒有「這一版的重點」這一段時是空的（畫面只放完整說明的連結）');
+      ok(JSON.stringify(releaseHighlights('### 這一版的重點\r\n- 看 [說明](https://x) 與 `code`\r\n### 下一段\r\n- 不要')) === '["看 說明 與 code"]',
+        '更新重點：拿掉連結網址與程式碼記號，到下一個標題為止');
+    }
+    const cjs = fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8'), sjs = fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8');
+    ok(/function updateHighlights\(u\)/.test(cjs) && (cjs.match(/updateHighlights\(u\)/g) || []).length >= 2 && /updateHighlights\(u\)/.test(sjs) && !/u\.notes/.test(cjs + sjs),
+      '更新提醒視窗與「設定 → 關於」：只列出更新重點＋完整說明的連結');
     ok(r.data.url === 'https://github.com/GornBear/Gorn-AITavern/releases/latest', '下載連結不是這個儲存庫的頁面時：換成儲存庫的 Releases 頁面', r.data.url);
     const again = await j('GET', '/api/update-check');
     ok(again.data.checked === r.data.checked, '沒有按「立即檢查」時用暫存的結果（不會一直連線）');
@@ -2035,6 +2051,33 @@ function rawReq(method, url, headers = {}, body) {
     ok(raw2.main_prompt === '自訂的主要提示' && (await j('GET', '/api/settings')).data.settings.memory_prompt.length > 50, '改過的欄位照樣保留；讀取時沒存的欄位用預設');
     await j('PUT', '/api/settings', { main_prompt: (await j('GET', '/api/settings/defaults')).data.main_prompt });
     ok(!('main_prompt' in JSON.parse(fs.readFileSync(path.join(process.env.TAVERN_DATA_DIR, 'settings.json'), 'utf8'))), '改回預設的內容：又變成跟隨預設');
+    // 預設狀態（status_presets）：內建三個分類，有「時間」；說明都在 200 字以內
+    {
+      const readRaw = () => JSON.parse(fs.readFileSync(path.join(process.env.TAVERN_DATA_DIR, 'settings.json'), 'utf8'));
+      const ps = (await j('GET', '/api/settings')).data.settings.status_presets;
+      const names = c => [...c.char_fields, ...c.user_fields].map(f => f.name);
+      ok(Array.isArray(ps) && ps.map(c => c.id).join() === 'daily,rpg,simple' && names(ps[0]).includes('時間') && names(ps[2]).includes('時間')
+        && JSON.stringify(ps) === JSON.stringify((await j('GET', '/api/settings/defaults')).data.status_presets),
+        '預設狀態：內建戀愛／日常、冒險／RPG、簡易，日常與簡易有「時間」', JSON.stringify(ps?.map(c => [c.id, names(c)])));
+      const all = ps.flatMap(c => [...c.char_fields, ...c.user_fields]);
+      ok(all.every(f => f.hint.length >= 40 && f.hint.length <= 200) && all.find(f => f.name === '好感度').hint.includes('一次最多變動 5'),
+        '預設狀態：每個說明都具體寫出填寫規則（40～200 字）', all.map(f => `${f.name}:${f.hint.length}`).join(','));
+      // 修改：整理過再存（沒名稱的分類拿掉、id 補上、同名欄位只留一個、欄位 key 補上）
+      let r = await j('PUT', '/api/settings', { status_presets: [
+        { name: '  我的分類 ', char_fields: [{ name: '體力', type: 'number', max: 50, hint: '跑步時減少', initial: '50' }, { name: '體力', type: 'text' }], user_fields: [{ name: '天氣', hint: '晴、雨' }] },
+        { name: '', char_fields: [{ name: '沒分類名' }] },
+        { id: 'x y', name: '第二類' }] });
+      const saved = r.data.settings?.status_presets;
+      ok(r.status === 200 && saved.length === 2 && saved[0].name === '我的分類' && saved[0].id === 'c1' && saved[1].id === 'c2'
+        && saved[0].char_fields.length === 1 && saved[0].char_fields[0].key === 'f1' && saved[0].char_fields[0].max === 50 && saved[0].user_fields[0].key === 'u1'
+        && saved[1].char_fields.length === 0 && JSON.stringify(readRaw().status_presets) === JSON.stringify(saved),
+        '預設狀態：修改後整理過再存進 settings.json', JSON.stringify(saved));
+      r = await j('PUT', '/api/settings', { status_presets: 'abc' });
+      ok(r.status === 400 && JSON.stringify((await j('GET', '/api/settings')).data.settings.status_presets) === JSON.stringify(saved), '預設狀態：格式不對時拒絕，原本的不變');
+      r = await j('PUT', '/api/settings', { status_presets: null });
+      ok(r.status === 200 && JSON.stringify(r.data.settings.status_presets) === JSON.stringify(ps) && !('status_presets' in readRaw()),
+        '預設狀態：還原內建預設後 settings.json 不另外存（之後跟著新版的內建預設）');
+    }
     // 思考過程跟著各自的版本：先用思考型模型生成，再換成不會思考的模型重新生成，舊的思考不會殘留
     {
       const tc = (await j('POST', `/api/characters/${rcId}/chats`, {})).data;
@@ -3824,6 +3867,58 @@ function rawReq(method, url, headers = {}, body) {
     const imgRule = /html\[data-bg="image"\]::before \{([^}]*)\}/.exec(css)?.[1] || '';
     ok(/var\(--bg-image/.test(imgRule) && /translateZ\(0\)/.test(imgRule) && !/var\(--bg-image[^;]*\bfixed\b/.test(css) && /:not\(\[data-bg="image"\]\)::before \{ display: none; \}/.test(css),
       '自訂背景圖：用固定的獨立圖層顯示（不用 background-attachment: fixed）');
+
+    // 視窗尺寸：角色／世界編輯、對話設定用大尺寸；角色卡、世界卡預覽用 1100px
+    {
+      const read = f => fs.readFileSync(path.join(PROJ, 'public/js', f), 'utf8');
+      const core = read('core.js'), chatJs = read('chat.js'), worldJs = read('world.js'), edJs = read('editors.js');
+      const optsOf = (src, re) => (re.exec(src)?.[1] || '');
+      ok(/wide === 'xl' \? 'min\(1600px, 100%\)'/.test(core) && /\.modal-box\.xl\.fixed-size \{ height:/.test(css)
+        && /角色設定：\$\{ch\.data\.name\}`.*wide: 'xl', fixed: true/.test(edJs)
+        && /世界設定：\$\{w\.name\}`.*wide: 'xl', fixed: true/.test(worldJs)
+        && /對話設定：\$\{c\.title\}`.*wide: 'xl'/.test(chatJs),
+        '視窗尺寸：角色編輯、世界編輯、對話設定拉寬到 1600px，底部拉長');
+      // 點外面關閉：只有預覽與提示詞檢視；編輯器、對話設定不行
+      const charDetail = optsOf(worldJs, /openModal\(d\.name, body, \[\], \{([^}]*)\}\)/);
+      const worldDetail = optsOf(worldJs, /openModal\(w\.name, body, \[\], \{([^}]*)\}\)/);
+      const promptView = optsOf(chatJs, /openModal\('組裝後的提示詞'[^\n]*\{([^}]*)\}\);/);
+      ok([charDetail, worldDetail, promptView].every(o => /backdrop: true/.test(o) && /wide: true/.test(o)),
+        '點外面關閉：角色卡預覽、世界卡預覽、提示詞檢視（預覽頁 1100px）');
+      ok(/modalBackdrop && modalDownOutside && e\.target === e\.currentTarget\) closeModal\(\)/.test(core)
+        && /closeModal = \(\) => \{[^}]*modalBackdrop = false/.test(core)
+        && !/backdrop/.test(edJs) && !/backdrop/.test(optsOf(worldJs, /世界設定：[^\n]*\{([^}]*)\}\);/)) && !/backdrop/.test(optsOf(chatJs, /對話設定：[^\n]*\{([^}]*)\}\);/)),
+        '點外面關閉：按下與放開都在外面才算；編輯器與對話設定不會因為點外面關閉');
+      ok(/const content = bind\(h\('textarea', \{ rows: 13,/.test(edJs), '世界書條目：內容欄位初始 13 行（原本 5 行的約 2.4 倍）');
+      // 狀態欄分頁：名稱欄位減半、文字的初始值拉寬；預設狀態一個一個加入，不取代原本的欄位
+      ok(/\.sf-main \.sf-name \{ flex: 0 1 150px;/.test(css) && /\.sf-lab\.sf-init \{ flex: 1 1 /.test(css),
+        '狀態欄分頁：名稱欄位 150px（原本 300px），文字的初始值拉寬到右邊');
+      ok(!/套用範本|STATUS_TEMPLATES/.test(edJs) && /\(!dup && hasName\(k, f\.name\)\)\) return false;\s*const \{ key: _key, \.\.\.rest \} = structuredClone\(f\);\s*list\.push\(\{ \.\.\.rest, name: freeName\(k, f\.name\)/.test(edJs)
+        && !/lists\[k\] = \[\]/.test(edJs) && /全部加入/.test(edJs),
+        '狀態欄分頁：預設狀態點一下加入一個（不取代原本的欄位），分類可以「全部加入」');
+      // 打勾用名稱比對、改名時馬上更新；打勾的可以再點一次重複加入（名稱加編號），「全部加入」只加還沒有的
+      ok(/if \(prop === 'name' && !preset\) paintPick\(\)/.test(edJs) && /class: 'pst-chip' \+ \(has \? ' added' : ''\), disabled: full,/.test(edJs)
+        && /onclick: \(\) => \{ if \(addPreset\(k, prefix, f, true\)\) render\(\); \}/.test(edJs)
+        && /if \(hasName\(k, f\.name\)\) continue;\s*if \(addPreset\(k, prefix, f\)\) added\+\+/.test(edJs),
+        '從預設加入：打勾跟著欄位名稱即時更新，打勾的可以重複加入，「全部加入」只加還沒有的');
+      const setJs = read('settings.js');
+      ok(/async function openStatusPresetEditor/.test(edJs) && /openStatusPresetEditor\(\{ onSaved/.test(edJs) && /openStatusPresetEditor\(\)/.test(setJs)
+        && /api\('PUT', '\/api\/settings', \{ status_presets: cats \}\)/.test(edJs),
+        '預設狀態編輯器：狀態欄分頁右上角與「設定 → 提示詞設定」都能打開，儲存到設定');
+      ok(/class: 'wi-strip pst-strip'/.test(edJs) && /openCat = on \? null : cat\.id/.test(edJs) && /catBox\.hidden = !cat/.test(edJs),
+        '從預設加入：分類排成一行橫向捲動，點分類才在下面展開，再點一次收起');
+      ok(/\.pst-tab \.lab \{[^}]*min-width: calc\(3em \+ 1\.6em\);/.test(css) && /h\('span', \{ class: 'n' \}, `\(\$\{n\}\)`\)/.test(edJs),
+        '從預設加入：分類標籤的名稱最少三個字寬，後面只顯示數量（例如「簡易(3)」）');
+      // 存檔前的檢查：所有問題一次列出（每則一個提醒），不是只講第一個
+      ok(/function statusListErrors/.test(edJs) && /function toastErrors/.test(edJs) && !/checkStatusLists/.test(edJs)
+        && /errs\.add\(`有多個分類都叫「\$\{dup\}」`\)/.test(edJs) && /return toastErrors\(\[\.\.\.errs\]\)/.test(edJs)
+        && /if \(statusErrs\.length\) return toastErrors\(statusErrs/.test(edJs) && /if \(statusErrs\.length\) return toastErrors\(statusErrs/.test(worldJs),
+        '狀態欄與預設狀態：有好幾個衝突時一次顯示多則提醒');
+      // 提醒消失時淡出；關閉動畫時直接消失
+      ok(/if \(!motionOn\(\)\) return el\.remove\(\);\s*el\.classList\.add\('out'\)/.test(core) && /#toast div\.out \{ animation: toast-out/.test(css),
+        '提醒：消失時淡出（跟著「設定 → 外觀」的動畫開關）');
+      const iSys = setJs.indexOf("'系統提示詞'"), iWorld = setJs.indexOf("'大世界系統提示詞'"), iPre = setJs.indexOf("h('legend', {}, '預設狀態')"), iMem = setJs.indexOf("'記憶與上下文壓縮'");
+      ok(iSys > 0 && iSys < iWorld && iWorld < iPre && iPre < iMem, '設定 → 提示詞設定：「預設狀態」在兩個系統提示詞後面，不夾在中間');
+    }
 
     await j('PUT', '/api/settings', { memory_auto: before.memory_auto, memory_enabled: before.memory_enabled });
     await j('DELETE', `/api/characters/${ch.id}`);
