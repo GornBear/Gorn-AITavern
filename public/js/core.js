@@ -1005,7 +1005,7 @@ function openUpdatePopup(u) {
     h('div', { class: 'crop-box ask-box update-popup', role: 'alertdialog' },
       h('h3', {}, `有新版本：v${u.latest}`),
       h('p', { class: 'ask-note' }, `目前使用的是 v${u.current}。`),
-      // 只列出這一版的重點標題（純文字），完整說明在 GitHub 的頁面
+      // 只列出 Release 說明「更新重點」的標題（純文字），完整說明在 GitHub 的頁面
       updateHighlights(u),
       h('p', { class: 'ask-note' }, '更新方式：下載新版解壓縮到新的資料夾，再把舊資料夾裡的 userdata/ 整個複製過去（角色卡、對話、設定與金鑰都在裡面）。'),
       dataFolderBtn(),

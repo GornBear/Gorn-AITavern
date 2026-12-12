@@ -46,7 +46,7 @@ http.createServer((req, res) => {
       return res.end();
     }
     // 檢查更新：假的 GitHub Releases（最新版本 99.0.0；連結故意指到別的網站，伺服器要換回儲存庫的頁面）
-    if (req.url === '/github/releases/latest') return res.writeHead(200, { 'Content-Type': 'application/json' }), res.end(JSON.stringify({ tag_name: 'v99.0.0', name: 'AI 酒館 v99.0.0', html_url: 'https://evil.example.com/x', body: '## AI 酒館 v99.0.0\n\n### 下載\n\n| 檔案 | 說明 |\n|---|---|\n| `AI-Tavern-v99.0.0.rar` | 較小 |\n\n### 這一版的重點\n\n- UI 改動與優化\n- 加入**預設狀態**編輯功能\n  - 縮排的細項不顯示\n\n### 詳細說明\n\n**UI 改動**\n- 很長的說明\n\n完整說明請看 [README](https://github.com/GornBear/Gorn-AITavern#readme)。', published_at: '2026-11-25T00:00:00Z' }));
+    if (req.url === '/github/releases/latest') return res.writeHead(200, { 'Content-Type': 'application/json' }), res.end(JSON.stringify({ tag_name: 'v99.0.0', name: 'AI 酒館 v99.0.0', html_url: 'https://evil.example.com/x', body: '## AI 酒館 v99.0.0\n\n### 更新重點\n\n- UI 改動與優化\n- 加入**預設狀態**編輯功能\n  - 縮排的細項不顯示\n\n### 詳細說明\n\n**UI 改動**\n- 很長的說明\n\n### 下載\n\n| 檔案 | 說明 |\n|---|---|\n| `AI-Tavern-v99.0.0.rar` | 較小 |\n\n完整說明請看 [README](https://github.com/GornBear/Gorn-AITavern#readme)。', published_at: '2026-11-25T00:00:00Z' }));
     if (req.url.startsWith('/gem/') && req.url.endsWith('/models')) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ data: [{ id: 'models/gemini-z' }, { id: 'models/gemini-a' }] })); }
     // 上下文長度：LM Studio 自己的 API（目前載入的長度）、OpenRouter 風格的清單（context_length）
     if (req.url === '/api/v0/models') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ data: [{ id: 'mock-a', max_context_length: 131072, loaded_context_length: 32768 }, { id: 'not-in-list', max_context_length: 4096 }] })); }

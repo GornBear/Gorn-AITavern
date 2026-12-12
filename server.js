@@ -1344,7 +1344,7 @@ async function checkUpdate(force) {
     if (!/^\d+\.\d+/.test(latest)) throw new Error('讀不懂最新版本的版本號');
     // 連結只接受 GitHub 上這個儲存庫的頁面（回應被竄改時不會帶你到別的網站）
     const url = typeof rel.html_url === 'string' && rel.html_url.startsWith(`https://github.com/${UPDATE_REPO}/`) ? rel.html_url : RELEASES_PAGE;
-    // highlights：只取 Release 說明裡「這一版的重點」的大標題（整篇說明有下載方式等其他段落，放進提醒視窗太長）；完整說明在 url 的頁面
+    // highlights：只取 Release 說明裡「更新重點」的大標題（整篇說明有下載方式等其他段落，放進提醒視窗太長）；完整說明在 url 的頁面
     const data = { ...base, latest, newer: isNewerVersion(latest, APP_VERSION), url, name: String(rel.name || ''), highlights: releaseHighlights(rel.body), published: rel.published_at || null };
     updateCache = { at: Date.now(), data };
     return data;

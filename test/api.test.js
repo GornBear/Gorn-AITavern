@@ -1472,16 +1472,20 @@ function rawReq(method, url, headers = {}, body) {
     const ver = JSON.parse(fs.readFileSync(path.join(PROJ, 'package.json'), 'utf8')).version;
     r = await j('GET', '/api/update-check?force=1');
     ok(r.status === 200 && r.data.current === ver && r.data.latest === '99.0.0' && r.data.newer === true, '檢查更新：讀到最新版本並和目前的比較', JSON.stringify(r.data).slice(0, 200));
-    // 更新提醒只顯示「這一版的重點」的大標題：下載表格、細項、詳細說明都不放
+    // 更新提醒只顯示「更新重點」的大標題：細項、緊接著的詳細說明、下載表格都不放
     ok(JSON.stringify(r.data.highlights) === JSON.stringify(['UI 改動與優化', '加入預設狀態編輯功能']) && !('notes' in r.data),
-      '檢查更新：只回傳「這一版的重點」的大標題（不是整篇 Release 說明）', JSON.stringify(r.data.highlights));
+      '檢查更新：只回傳「更新重點」的大標題（不是整篇 Release 說明）', JSON.stringify(r.data.highlights));
     {
       const { releaseHighlights } = require(path.join(PROJ, 'lib/util.js'));
-      // 舊的寫法（v2.1.x）：每個重點是一行粗體標題，下面接細項
+      // 舊的寫法（v2.2.0 以前）：段落叫「這一版的重點」，每個重點是一行粗體標題，下面接細項
       const old = '### 下載\n- 不要這個\n\n### 這一版的重點\n\n**匯出時自己選存檔位置**\n- 細項一\n- 細項二\n\n**世界卡**\n- 細項\n\n完整說明請看 [README](https://x)。';
       ok(JSON.stringify(releaseHighlights(old)) === '["匯出時自己選存檔位置","世界卡"]', '更新重點：舊的寫法取粗體標題，細項不取', JSON.stringify(releaseHighlights(old)));
       ok(JSON.stringify(releaseHighlights('## 更新內容\n- 測試')) === '[]' && JSON.stringify(releaseHighlights(null)) === '[]',
-        '更新重點：沒有「這一版的重點」這一段時是空的（畫面只放完整說明的連結）');
+        '更新重點：沒有「更新重點」這一段時是空的（畫面只放完整說明的連結）');
+      // Release 說明的寫法：更新重點後面緊接著詳細說明（詳細說明的粗體小標不能被當成重點）
+      const tpl = '## AI 酒館 v9.9.9\n\n### 更新重點\n\n- 重點一\n- 重點二\n\n### 詳細說明\n\n**重點一**\n- 細項\n\n### 下載\n\n| 檔案 | 說明 |\n';
+      ok(JSON.stringify(releaseHighlights(tpl)) === '["重點一","重點二"]',
+        '更新重點：「更新重點 → 詳細說明 → 下載」的寫法只取更新重點的清單', JSON.stringify(releaseHighlights(tpl)));
       ok(JSON.stringify(releaseHighlights('### 這一版的重點\r\n- 看 [說明](https://x) 與 `code`\r\n### 下一段\r\n- 不要')) === '["看 說明 與 code"]',
         '更新重點：拿掉連結網址與程式碼記號，到下一個標題為止');
     }
