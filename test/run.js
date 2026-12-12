@@ -7,7 +7,14 @@ const os = require('os');
 const path = require('path');
 const net = require('net');
 
+const { removePath } = require('../lib/util'); // 不用 fs.rmSync：Node.js 23、25 在 Windows 上遇到中文路徑會無聲當掉
+
 const ROOT = path.join(__dirname, '..');
+// 以前的測試被中斷（Ctrl+C、當機）留下的暫存資料夾：超過一天的先清掉（正在跑的另一組測試不會被清到）
+for (const n of fs.readdirSync(os.tmpdir()).filter(n => /^tavern-test-/.test(n))) {
+  const p = path.join(os.tmpdir(), n);
+  try { if (Date.now() - fs.statSync(p).mtimeMs > 86400000) removePath(p, { retries: 2, delay: 100 }); } catch { /* 清不掉：下次再試 */ }
+}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-test-'));
 const children = [];
 
@@ -30,10 +37,16 @@ const start = (args, env, readyText) => new Promise((resolve, reject) => {
   p.stderr.on('data', d => (out += d));
   p.on('exit', code => { clearTimeout(timer); reject(new Error(`程序提早結束（${code}）：${args.join(' ')}\n${out}`)); });
 });
+let cleaned = false;
 function cleanup() {
+  if (cleaned) return;
+  cleaned = true;
   for (const p of children) { try { p.kill(); } catch { } }
-  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { }
+  // 子程序剛結束時 Windows 可能還鎖著檔案：多試幾次
+  try { removePath(tmp, { retries: 5, delay: 200 }); } catch (e) { console.warn(`暫存資料夾沒有清乾淨：${tmp}（${e.code || e.message}），下次跑測試時會清掉`); }
 }
+// 按 Ctrl+C、關掉主控台中斷測試：一樣停掉子程序、清掉暫存資料夾
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(sig, () => { cleanup(); process.exit(130); }); } catch { /* 這個平台沒有這個訊號 */ } }
 
 (async () => {
   const logDir = path.join(tmp, 'mock');

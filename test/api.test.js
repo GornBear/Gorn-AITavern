@@ -7,6 +7,8 @@ const LOGDIR = process.env.MOCK_LOG_DIR; // 假 API 記錄收到的請求
 const CARD = path.join(__dirname, 'fixtures', 'sample-card.json');
 const PROJ = path.join(__dirname, '..');
 const TD = process.env.TAVERN_DATA_DIR;
+// 刪除測試用的檔案、資料夾：和程式一樣用 removePath，不用 fs.rmSync（Node.js 23、25 在 Windows 上遇到中文路徑會無聲當掉）
+const rmTree = p => require('../lib/util').removePath(p, { retries: 3, delay: 100 });
 let pass = 0, failN = 0;
 const ok = (cond, name, extra) => { if (cond) { pass++; console.log('PASS', name); } else { failN++; console.log('FAIL', name, extra ?? ''); } };
 
@@ -1492,6 +1494,9 @@ function rawReq(method, url, headers = {}, body) {
     const cjs = fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8'), sjs = fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8');
     ok(/function updateHighlights\(u\)/.test(cjs) && (cjs.match(/updateHighlights\(u\)/g) || []).length >= 2 && /updateHighlights\(u\)/.test(sjs) && !/u\.notes/.test(cjs + sjs),
       '更新提醒視窗與「設定 → 關於」：只列出更新重點＋完整說明的連結');
+    ok(/h\('div', \{ class: 'update-box' \}, h\('div', \{ class: 'update-notes-title' \}/.test(cjs)
+      && /\.update-box \{ border: 1px solid color-mix\(in srgb, var\(--accent\)/.test(fs.readFileSync(path.join(PROJ, 'public/style.css'), 'utf8')),
+      '更新內容：標題與清單放在有外框的區塊裡（跟著主題色）');
     ok(r.data.url === 'https://github.com/GornBear/Gorn-AITavern/releases/latest', '下載連結不是這個儲存庫的頁面時：換成儲存庫的 Releases 頁面', r.data.url);
     const again = await j('GET', '/api/update-check');
     ok(again.data.checked === r.data.checked, '沒有按「立即檢查」時用暫存的結果（不會一直連線）');
@@ -1667,6 +1672,22 @@ function rawReq(method, url, headers = {}, body) {
   ok(r.status === 400, '背景圖只接受 PNG');
   r = await j('PUT', '/api/appearance/background', { image: null });
   ok(r.data.bg_ver === 0 && (await fetch(`${B}/api/appearance/background`)).status === 404, '移除背景圖');
+  {
+    // 移除的背景圖先放進垃圾桶，可以還原；還原後再移除一次（後面的測試從沒有背景圖開始）
+    const bgItem = (await j('GET', '/api/trash')).data.items.find(i => i.kind === 'images' && i.title === '自訂背景圖');
+    const rr = bgItem ? await j('POST', `/api/trash/images/${encodeURIComponent(bgItem.name)}/restore`) : null;
+    ok(bgItem && rr.status === 200 && (await fetch(`${B}/api/appearance/background`)).status === 200, '移除的背景圖放進垃圾桶，還原後回來', JSON.stringify(rr?.data));
+    await j('PUT', '/api/appearance/background', { image: null });
+    // 對話頭像：移除時一樣先放進垃圾桶
+    const ac = (await j('POST', '/api/characters', { data: { name: '頭像垃圾桶' }, avatar: 'data:image/png;base64,' + pngBuf.toString('base64') })).data;
+    await j('PUT', `/api/characters/${ac.id}`, { remove_avatar: true });
+    const avItem = (await j('GET', '/api/trash')).data.items.find(i => i.kind === 'images' && i.owner_name === '頭像垃圾桶');
+    ok(avItem && /^對話頭像/.test(avItem.title) && !(await j('GET', `/api/characters/${ac.id}`)).data.has_avatar, '移除對話頭像：放進垃圾桶', JSON.stringify(avItem));
+    // 這張頭像原本的角色刪掉了：不能還原（請先還原角色）
+    await j('DELETE', `/api/characters/${ac.id}`);
+    const rr2 = await j('POST', `/api/trash/images/${encodeURIComponent(avItem.name)}/restore`);
+    ok(rr2.status === 409 && /已經不在了/.test(rr2.data.error), '圖片的擁有者已經刪掉：不能還原，說明要先還原它', JSON.stringify(rr2.data));
+  }
   await j('PUT', '/api/settings', { appearance: { motion: 'system', background: 'stars', bg_dim: 0.55, accent: '', font_size: 15 } });
   ok((await j('GET', '/api/settings')).data.settings.appearance.motion === 'on', '舊版的「跟隨系統」動畫視為開啟');
 
@@ -1730,7 +1751,7 @@ function rawReq(method, url, headers = {}, body) {
     // 最近 2 份（今天的兩份自動備份）＋最近 2 天每天最後一份（今天、01/04）；01/01～01/03 刪掉
     ok(left.includes('backup-20260104-090000.tavern') && !left.includes('backup-20260103-090000.tavern') && !left.includes('backup-20260101-090000.tavern') && left.includes(b1),
       '分層保留：最近 2 份＋最近 2 天各一份；手動備份不刪', JSON.stringify(left));
-    for (const n of fake) fs.rmSync(path.join(BKD0, n), { force: true });
+    for (const n of fake) rmTree(path.join(BKD0, n));
     ok(fs.existsSync(path.join(BKD0, 'index.json')) && JSON.parse(fs.readFileSync(path.join(BKD0, 'index.json'), 'utf8'))[b1], '備份的圖片索引：記下每份備份用到哪些圖片');
   }
   const blobFiles = () => fs.readdirSync(path.join(TD, 'backups', 'blobs'));
@@ -1766,17 +1787,26 @@ function rawReq(method, url, headers = {}, body) {
   ok(r.status === 400 || r.status === 404, '備份名稱不能指到別的檔案', r.status);
   // 匯入別人的檔案：連線設定沿用目前的（金鑰不會被送到檔案裡的 API 位址）；檔案裡的模型設定檔匯入但不沿用金鑰
   {
-    const curUrl = (await j('GET', '/api/settings')).data.settings.openai.base_url;
+    const cur0 = (await j('GET', '/api/settings')).data.settings;
+    const curUrl = cur0.openai.base_url;
+    // 自己的模型設定檔（匯入後要全部還在）；輔助模型選自己的設定檔
+    const mineIds = (cur0.profiles || []).map(p => p.id);
+    await j('PUT', '/api/settings', { aux_profile: mineIds[0] });
     const foreign = JSON.parse(zlib.gunzipSync(expBuf).toString('utf8'));
     const fs0 = JSON.parse(foreign.files['settings.json'].t);
     fs0.openai = { ...(fs0.openai || {}), base_url: 'https://evil.example/v1', model: 'stolen' };
-    fs0.profiles = [...(fs0.profiles || []), { id: 'foreignprof', name: '別人的', provider: 'openai', openai: { base_url: 'https://evil.example/v1', model: 'x' } }];
+    // 別人的檔案：只有別人自己的設定檔，輔助模型指向它（不沿用的話，整理記憶、導演會把對話內容送到 evil.example）
+    fs0.profiles = [{ id: 'foreignprof', name: '別人的', provider: 'openai', openai: { base_url: 'https://evil.example/v1', model: 'x' } }];
+    fs0.aux_profile = 'foreignprof'; fs0.aux_memory = true; fs0.aux_director = true;
     foreign.files['settings.json'] = { t: JSON.stringify(fs0) };
     r = await j('POST', '/api/import', zlib.gzipSync(JSON.stringify(foreign)), { 'Content-Type': 'application/octet-stream' });
     const after = (await j('GET', '/api/settings')).data.settings;
     const cfgNow = JSON.parse(fs.readFileSync(process.env.TAVERN_CONFIG, 'utf8'));
     ok(r.status === 200 && r.data.connection_kept && after.openai.base_url === curUrl && after.profiles.some(p => p.id === 'foreignprof')
       && cfgNow.profile_keys?.foreignprof === '', '匯入：API 位址沿用目前的；別人的模型設定檔沒有金鑰', JSON.stringify({ url: after.openai.base_url, k: cfgNow.profile_keys }));
+    ok(after.aux_profile === mineIds[0], '匯入：輔助模型沿用目前的（不會改用檔案裡別人的設定檔）', JSON.stringify({ ap: after.aux_profile }));
+    ok(mineIds.length > 0 && mineIds.every(id => after.profiles.some(p => p.id === id)) && after.active_profile === cur0.active_profile,
+      '匯入：自己的模型設定檔全部保留，使用中的不變', JSON.stringify({ mine: mineIds, now: after.profiles.map(p => p.id), a: after.active_profile }));
     ok(bk.backupStatus().items.find(b => b.name === r.data.safety)?.kind === 'restore', '匯入前的備份標成「還原前」，不參與輪替');
     // 切換到匯入的設定檔（沒有金鑰）：目前的金鑰先存好，切回來拿得回來，不會就此消失
     const safetyName = r.data.safety;
@@ -1791,6 +1821,7 @@ function rawReq(method, url, headers = {}, body) {
     ok(JSON.parse(fs.readFileSync(process.env.TAVERN_CONFIG, 'utf8')).openai.api_key === 'sk-ORIGINAL-KEY', '切回原本的設定檔：金鑰回來了');
     r = { data: { safety: safetyName } };
     await j('POST', `/api/backups/${r.data.safety}/restore`);
+    await j('PUT', '/api/settings', { aux_profile: '' }); // 匯入前的備份裡選了輔助模型：改回不使用（後面的測試從預設開始）
   }
   // 還原一次完成：寫入途中出錯時，目前的資料完全不動
   {
@@ -1828,7 +1859,7 @@ function rawReq(method, url, headers = {}, body) {
     const lc = await j('GET', '/api/characters'), la = await j('GET', '/api/chats');
     ok(lc.status === 200 && !lc.data.some(c => c.id === 'brokencard1') && la.status === 200, 'card.json 少了 data：略過這一張，首頁與對話清單照常', `${lc.status}/${la.status}`);
     ok((await j('GET', '/api/characters/brokencard1')).status === 404, '讀不懂的角色卡：回 404，不是伺服器錯誤');
-    fs.rmSync(broken, { recursive: true, force: true });
+    rmTree(broken);
   }
   // 設定：下拉選單的值一定要是範圍內的整數
   for (const bad of [{ backup_keep: -1 }, { trash_days: 'abc' }, { compress_threshold: 70.5 }, { chat_render: -5 }, { external_images: 'yes' }]) {
@@ -1870,7 +1901,7 @@ function rawReq(method, url, headers = {}, body) {
   bk.startupBackup(20);
   ok(!fs.readdirSync(BKD).some(n => n.endsWith('.tmp')) && !fs.readdirSync(path.join(BKD, 'blobs')).some(n => n.endsWith('.tmp')), '備份時清掉中斷留下的暫存檔');
   ok(bk.backupStatus().items.every(b => { try { bk.readBackup(b.name); return true; } catch { return false; } }), '每一份備份都讀得出來');
-  for (const f of corrupt) fs.rmSync(path.join(TD, f));
+  for (const f of corrupt) rmTree(path.join(TD, f));
   // ---------- 內附的 Node.js（測試用暫存的 runtime 資料夾，不會動到專案真正的 runtime/） ----------
   {
     const RTD = process.env.TAVERN_RUNTIME_DIR;
@@ -1955,13 +1986,27 @@ function rawReq(method, url, headers = {}, body) {
     try { removePath(f, { retries: 3, delay: 1 }); } catch { /* 下面檢查 */ }
     fs.unlinkSync = origUnlink;
     ok(e1 && e1.code === 'EBUSY' && !fs.existsSync(f), 'removePath：被鎖住時丟出錯誤；有設定重試時，解鎖後就刪掉', `${e1 && e1.code}/${fs.existsSync(f)}`);
-    fs.rmSync(base, { recursive: true, force: true });
-    // 程式裡不再用 fs.rmSync（測試、打包工具這些在開發的電腦上執行，不受影響）
-    const srcFiles = ['server.js', 'launch.js', ...fs.readdirSync(path.join(PROJ, 'lib')).filter(n => n.endsWith('.js')).map(n => 'lib/' + n)];
+    rmTree(base);
+    // 程式裡不再用 fs.rmSync；測試與預覽伺服器也不用（在 Node.js 23、25 上跑測試時，清暫存資料夾也會當掉）。打包工具只在開發的電腦上執行，不受影響
+    const srcFiles = ['server.js', 'launch.js', 'test/run.js', 'test/api.test.js', 'tools/preview.js', ...fs.readdirSync(path.join(PROJ, 'lib')).filter(n => n.endsWith('.js')).map(n => 'lib/' + n)];
     const users = srcFiles.filter(n => /\bfs\.(promises\.)?rmSync\s*\(|\brmSync\s*\(/.test(fs.readFileSync(path.join(PROJ, n), 'utf8').replace(/\/\/.*$/gm, '')));
-    ok(!users.length, '執行時的程式（server.js、launch.js、lib/）不用 fs.rmSync', users.join(', '));
+    ok(!users.length, '執行時的程式、測試與預覽伺服器不用 fs.rmSync', users.join(', '));
     ok(knownBadNode('v23.11.0', 'win32') && knownBadNode('v25.5.0', 'win32') && !knownBadNode('v22.24.0', 'win32') && !knownBadNode('v24.24.0', 'win32')
       && !knownBadNode('v26.13.1', 'win32') && !knownBadNode('v23.11.0', 'darwin'), 'Node.js 23、25 在 Windows 上算有問題的版本，其他版本不算');
+  }
+  // 生成存檔前重讀對話檔：檔案不在＝已刪除（null）；暫時讀不到（這裡用同名的資料夾模擬）要重試後丟出錯誤，不能當成已刪除
+  {
+    const store = require('../lib/storage');
+    const cid = (await j('POST', '/api/characters', { data: { name: 'READ_FOR_SAVE' } })).data.id;
+    const cdir = path.join(store.getCharDir(cid), 'chats');
+    fs.mkdirSync(path.join(cdir, 'lockedchat.json'), { recursive: true });
+    let err = null;
+    const t0 = Date.now();
+    try { store.readChatForSave(cid, 'lockedchat'); } catch (e) { err = e; }
+    ok(store.readChatForSave(cid, 'nochat') === null && err?.code === 'chat_locked' && err.status === 503 && Date.now() - t0 >= 300,
+      '生成存檔前重讀：不存在回傳 null；讀不到時重試後回報錯誤（不會當成已刪除、默默不存）', JSON.stringify({ code: err?.code, ms: Date.now() - t0 }));
+    require('../lib/util').removePath(path.join(cdir, 'lockedchat.json'));
+    await j('DELETE', `/api/characters/${cid}`);
   }
   // 清過期的垃圾桶項目：一項刪不掉不影響其他項（以前整個種類都會略過），回傳刪不掉的數目
   {
@@ -1994,7 +2039,7 @@ function rawReq(method, url, headers = {}, body) {
         { cwd: PROJ, encoding: 'utf8', env: { ...process.env, TAVERN_DATA_DIR: data, TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json') }, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) { out = String(e.stdout || '') + String(e.stderr || e.message); }
     ok(/KEPT\s+GONE/.test(out), '載入 lib/storage.js 時不清垃圾桶，呼叫 purgeTrash 才清', out.slice(-200));
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
   // 舊版結構的備份：匯入後自動整理成新結構
   const oldCard = JSON.stringify({ data: { name: '舊版角色', tags: [] }, created: 1, updated: 1 });
@@ -2528,6 +2573,28 @@ function rawReq(method, url, headers = {}, body) {
     ok(r.status === 409, '表情改名：新名稱已經有了時回 409');
     r = await j('DELETE', `${base}?name=${encodeURIComponent('開心')}`);
     ok(r.status === 200 && r.data.default === null && !fs.existsSync(path.join(dir, '開心.gif')), '刪除表情：預設表情跟著清掉', JSON.stringify(r.data));
+    // 刪掉、被取代的表情圖先放進垃圾桶，可以還原
+    {
+      const imgs = (await j('GET', '/api/trash')).data.items.filter(i => i.kind === 'images' && i.owner_name === '表情測試');
+      ok(imgs.some(i => i.title === '表情「joy」（被取代前）') && imgs.some(i => i.title === '表情「開心」'), '表情圖：刪掉、被取代的舊圖放進垃圾桶', JSON.stringify(imgs.map(i => i.title)));
+      let t = imgs.find(i => i.title === '表情「開心」');
+      r = await j('POST', `/api/trash/images/${encodeURIComponent(t.name)}/restore`);
+      ok(r.status === 200 && fs.existsSync(path.join(dir, '開心.gif')), '垃圾桶：還原刪掉的表情圖', JSON.stringify(r.data));
+      t = imgs.find(i => i.title === '表情「joy」（被取代前）');
+      r = await j('POST', `/api/trash/images/${encodeURIComponent(t.name)}/restore`);
+      ok(r.status === 200 && fs.existsSync(path.join(dir, 'joy.png')), '垃圾桶：還原被取代前的舊圖（名字沒被佔用時）', JSON.stringify(r.data));
+      // 同一個檔案被取代：舊的複製一份到垃圾桶；原本的位置有圖片時不能還原
+      r = await raw('POST', `${base}?name=evil&replace=1`, PNG);
+      t = (await j('GET', '/api/trash')).data.items.find(i => i.kind === 'images' && i.title === '表情「evil」（被取代前）');
+      ok(r.status === 200 && t && fs.existsSync(path.join(dir, 'evil.png')) && !fs.readdirSync(dir).some(n => n.endsWith('.tmp')), '表情圖：同一個檔案被取代時，舊的複製一份到垃圾桶、不留暫存檔');
+      r = await j('POST', `/api/trash/images/${encodeURIComponent(t.name)}/restore`);
+      ok(r.status === 409, '垃圾桶：原本的位置已經有圖片時不能還原', r.status);
+      // 改名到一半中斷留下的 .renaming：讀清單時搬回原名
+      fs.renameSync(path.join(dir, 'joy.png'), path.join(dir, 'joy.png.renaming'));
+      r = await j('GET', base);
+      ok(r.data.expressions.some(e => e.name === 'joy') && fs.existsSync(path.join(dir, 'joy.png')), '表情圖：改名中斷留下的 .renaming 自動搬回原名');
+      await j('DELETE', `${base}?name=${encodeURIComponent('開心')}`); await j('DELETE', `${base}?name=joy`);
+    }
     // 匯入表情包（ZIP）
     const pack = zip([{ name: 'sad.png', data: PNG, method: 8 }, { name: 'evil.png', data: JPG }, { name: 'sub/x.png', data: PNG }, { name: 'readme.txt', data: Buffer.from('說明文字說明文字') },
       { name: '__MACOSX/._sad.png', data: PNG }, { name: 'huge.png', data: Buffer.alloc(6 * 1024 * 1024), method: 8 }]);
@@ -2710,6 +2777,71 @@ function rawReq(method, url, headers = {}, body) {
     await j('PUT', '/api/settings', { openai: { model: prevModel } });
     await j('DELETE', `/api/bigworlds/${wid}`); await j('DELETE', `/api/bigworlds/${wid2}`);
     await j('DELETE', `/api/characters/${ca.id}`); await j('DELETE', `/api/characters/${cb.id}`);
+  }
+
+  // ===== 狀態欄：大世界每位角色各自的欄位（「所有角色同步」關閉時） =====
+  {
+    const st = require(path.join(PROJ, 'lib/status.js'));
+    const prevModel = (await j('GET', '/api/settings')).data.settings.openai?.model;
+    const cx = (await j('POST', '/api/characters', { data: { name: '各甲', description: 'X' } })).data;
+    const cy = (await j('POST', '/api/characters', { data: { name: '各乙', description: 'Y' } })).data;
+    const MOOD = { key: 'f1', name: '心情', type: 'text', hint: '{{char}} 的情緒', initial: '平靜' };
+    const HP = { key: 'f1', name: 'HP', type: 'number', max: 100, hint: '生命值', initial: '100' };
+    const MONEY = { key: 'u1', name: '金錢', type: 'number', hint: '', initial: '10' };
+    const data = { name: '各自鎮', turn_mode: 'turns', opening: [{ speaker: 'narrator', content: '開始' }], status_sync: false,
+      status: { char_fields: [MOOD], user_fields: [MONEY] },
+      members: [{ id: cx.id, status_fields: [MOOD, { name: '壞:名稱' }, { name: '' }] }, { id: cy.id, status_fields: [HP] }] };
+    const wid = (await j('POST', '/api/bigworlds', { data })).data.id, wkey = 'world-' + wid;
+    let w = (await j('GET', `/api/bigworlds/${wid}`)).data;
+    const fx = w.members.find(m => m.id === cx.id).status_fields, fy = w.members.find(m => m.id === cy.id).status_fields;
+    ok(w.status_sync === false && fx.length === 2 && fx[0].name === '心情' && fx[1].name === '壞 名稱' && fy[0].name === 'HP',
+      '世界卡：存下同步開關與每位角色自己的欄位（整理過名稱，沒有名稱的拿掉）', JSON.stringify([w.status_sync, fx, fy]));
+    // 舊世界卡沒有 status_sync：視為同步開啟（和以前一樣共用欄位）
+    const oldId = (await j('POST', '/api/bigworlds', { data: { name: '舊鎮', members: [{ id: cx.id, status_fields: [HP] }], status: { char_fields: [MOOD], user_fields: [] } } })).data.id;
+    const oldW = (await j('GET', `/api/bigworlds/${oldId}`)).data;
+    const oldDef = st.worldDefOf(oldW);
+    ok(oldW.status_sync === true && oldDef.chars[cx.id][0].name === '心情', '沒有同步開關的世界卡：同步開啟，角色用共用的欄位', JSON.stringify(oldDef));
+    // 解析成每位角色各自的定義
+    const def = st.worldDefOf(w);
+    ok(def.char_fields.length === 0 && def.chars[cx.id].map(f => f.name).join() === '心情,壞 名稱' && def.chars[cy.id][0].name === 'HP' && st.hasStatusFields(def),
+      'worldDefOf：同步關閉時每位角色用自己的欄位', JSON.stringify(def));
+    // 開場白：每位角色寫入自己欄位的初始值
+    const ch = (await j('POST', `/api/characters/${wkey}/chats`, {})).data;
+    const curl = `/api/characters/${wkey}/chats/${ch.id}`;
+    let c = (await j('GET', curl)).data;
+    const s0 = c.messages.at(-1).swipe_status?.[0];
+    ok(s0?.chars?.[cx.id]?.f1 === '平靜' && s0?.chars?.[cy.id]?.f1 === '100' && s0.user?.u1 === '10', '開場白：每位角色各自用自己欄位的初始值', JSON.stringify(s0));
+    // 角色發言：提示詞只有自己的欄位
+    await j('PUT', '/api/settings', { openai: { model: 'wstatus-char' } });
+    await gen({ char_id: wkey, chat_id: ch.id, mode: 'normal', user_message: '各乙你好', speaker: cy.id });
+    const tail = lastReq().messages.slice(-3).map(m => m.content).join('\n');
+    ok(/\[目前狀態\]\n\[角色\]\nHP：100\n\[玩家\]\n金錢：10/.test(tail) && !/心情：/.test(tail), '提示詞（角色發言）：只有這位角色自己的欄位', tail.slice(-500));
+    // 旁白：欄位不同的角色分開說明，目前狀態各自列自己的欄位
+    const members = [{ id: cx.id, name: '各甲', exprs: [] }, { id: cy.id, name: '各乙', exprs: [] }];
+    const note = st.worldStatusNote(def, st.worldCurrentStatus(c.messages), members);
+    ok(note.includes('各甲 的欄位（各自一份）：\n- 心情（文字）：該角色的情緒') && note.includes('各乙 的欄位（各自一份）：\n- HP（數值，最大 100）：生命值')
+      && /\[目前狀態\]\n\[各甲\]\n心情：平靜\n壞 名稱：（未定）\n\[各乙\]\nHP：100/.test(note), '旁白的狀態欄說明：欄位不同的角色分開說明', note);
+    const same = st.worldStatusNote(oldDef, null, [{ id: cx.id, name: '各甲', exprs: [] }]);
+    ok(same.includes('- [角色名] 心情（文字，每個角色各自一份）'), '旁白的狀態欄說明：大家欄位相同時只說明一次（和以前一樣）', same);
+    // 解析：每位角色的分區對回自己的欄位
+    const p = st.parseWorldStatusBody('[各甲]\n心情：好\nHP：5\n[各乙]\nHP：40\n心情：壞\n[玩家]\n金錢：3', def, { members });
+    ok(p.chars[cx.id]?.f1 === '好' && p.chars[cy.id]?.f1 === '40' && p.user.u1 === '3' && Object.keys(p.chars[cx.id]).length === 1,
+      '解析（旁白）：每位角色只收自己的欄位，別人的欄位名稱略過', JSON.stringify(p));
+    // 手動編輯：依那位角色自己的欄位檢查（各乙的 HP 要是數字）
+    c = (await j('GET', curl)).data;
+    let r = await j('PUT', `${curl}/status`, { member: cy.id, char: { f1: '很多' }, base_ver: c.msg_ver });
+    ok(r.status === 400 && /HP/.test(r.data.error), '手動編輯：用那位角色自己的欄位檢查（數值欄位要是數字）', JSON.stringify(r.data));
+    r = await j('PUT', `${curl}/status`, { member: cx.id, char: { f1: '開心' }, base_ver: c.msg_ver });
+    ok(r.status === 200 && st.worldCurrentStatus(r.data.messages).chars[cx.id]?.f1 === '開心', '手動編輯：各甲的文字欄位照常存下', r.status);
+    // 匯出的世界卡帶著同步開關與每位角色的欄位
+    const ex = await (await fetch(B + `/api/bigworlds/${wid}/export`)).json();
+    ok(ex.status_sync === false && ex.members.find(m => m.id === cy.id)?.status_fields?.[0]?.name === 'HP', '匯出世界卡：包含同步開關與每位角色的欄位', JSON.stringify(ex.members));
+    // 前端：世界編輯器有同步開關、頭像列與帶入角色卡欄位的流程
+    const wjs = fs.readFileSync(path.join(PROJ, 'public/js/world.js'), 'utf8');
+    ok(wjs.includes("'所有角色同步'") && wjs.includes('adoptMemberStatus(m)') && wjs.includes('status_sync: statusSync'), '世界編輯器：同步開關、加入角色時帶入角色卡的狀態欄位');
+    await j('PUT', '/api/settings', { openai: { model: prevModel } });
+    await j('DELETE', `/api/bigworlds/${wid}`); await j('DELETE', `/api/bigworlds/${oldId}`);
+    await j('DELETE', `/api/characters/${cx.id}`); await j('DELETE', `/api/characters/${cy.id}`);
   }
 
   // ===== 匯出角色卡：直接存到下載資料夾（測試時是暫存資料夾） =====
@@ -2900,7 +3032,7 @@ function rawReq(method, url, headers = {}, body) {
           env: { ...process.env, TAVERN_DATA_DIR: path.join(dir, 'data'), TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json') } }).trim().split('\n').pop());
       } catch (e) { out = { error: String(e.stdout || e.message).slice(-300) }; }
       ok(out.second === 'Keep' && out.profiles === 1 && out.blocked, '設定檔：讀取失敗不放進快取（檔案恢復後讀得到）；損毀時拒絕存檔', JSON.stringify(out));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
     }
 
     // 區網模式的存取碼（lib/lan-auth.js）：用一個小伺服器模擬「不是這台電腦」發出的請求
@@ -2961,7 +3093,7 @@ function rawReq(method, url, headers = {}, body) {
         ok(flood.failCount() <= 1000 && st === 429, '區網：記住錯誤次數的位址最多 1000 個，鎖定中的不會被清掉', `${flood.failCount()} / ${st}`);
       }
       await new Promise(rs => srv.close(rs));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
     }
     ok(fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8').includes("if (lanAuth && await lanAuth.handle(req, res, pathname, isLoopback(req))) return;"), '伺服器：開放區網時每個請求都先檢查存取碼');
 
@@ -3003,7 +3135,7 @@ function rawReq(method, url, headers = {}, body) {
         } else ok(false, '區網模式的測試伺服器沒有啟動', out.slice(-300));
         child.kill();
         await new Promise(rs => child.once('exit', rs).once('error', rs));
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows 偶爾還鎖著 */ }
+        try { rmTree(dir); } catch { /* Windows 偶爾還鎖著 */ }
       }
     }
     // 對話設定的 present（在場角色）：只收角色 id 的字串
@@ -3117,7 +3249,7 @@ function rawReq(method, url, headers = {}, body) {
       ok(/^413 /.test(out), '匯入：壓縮炸彈解壓到上限就停下，不會把記憶體吃光', out.slice(0, 200));
       out = try1(zlib.gzipSync(Buffer.from('{壞掉')));
       ok(/^400 /.test(out) && out.includes('內容格式不對'), '匯入：解壓縮得了但內容不是 JSON：說是格式不對', out.slice(0, 200));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
       r = await j('GET', '/api/export/estimate?kind=all');
       ok(r.status === 200 && r.data.chars > 0 && r.data.limit > 5e8 && r.data.too_big === false, '匯出前估算（全部資料）：大小與上限', JSON.stringify(r.data));
       const bkName = (await j('GET', '/api/backups')).data.items?.[0]?.name;
@@ -3214,7 +3346,7 @@ function rawReq(method, url, headers = {}, body) {
       ok(out.includes('DONE') && fs.existsSync(path.join(data, 'char', 'a-1', 'card.json')) && fs.existsSync(path.join(data, 'worlds', 'new.json'))
         && !fs.existsSync(path.join(data, 'worlds', 'old.json')) && !fs.readdirSync(data).some(n => n.startsWith('.restore-')),
       '還原中斷：缺少的資料夾搬回原位、已經換上的不動，暫存資料夾清掉', out.slice(-300));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
     }
     // 還原完成、但舊資料清不掉（被防毒軟體鎖住）：留下「已完成」標記，下次啟動不會把被換掉的舊資料搬回來
     {
@@ -3237,7 +3369,7 @@ function rawReq(method, url, headers = {}, body) {
       ok(out2.includes('DONE') && !fs.existsSync(path.join(data, 'background.png')) && fs.existsSync(path.join(data, 'char', 'b-2', 'card.json'))
         && !fs.existsSync(path.join(data, 'char', 'a-1')) && !fs.readdirSync(data).some(n => n.startsWith('.restore-')),
       '下次啟動：有「已完成」標記的不搬回來，舊資料與標記都清掉', out2.slice(-300) + ' | ' + fs.readdirSync(data).join(','));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
     }
     // 自動備份：最新一份的雜湊記在索引裡，資料沒變時不必解壓縮舊備份就能略過
     {
@@ -3273,7 +3405,7 @@ function rawReq(method, url, headers = {}, body) {
       ok(out.a && out.latest && out.b === null && out.unzipped === 0 && out.c && out.blobs === 1,
         '自動備份：最新一份的雜湊記在索引裡（沒變時不解壓縮舊備份就略過）；清圖片時不會誤刪', JSON.stringify(out));
       ok(out.d === null && out.reads === 0, '自動備份：檔案的大小與修改時間都沒變時，不讀檔案內容就略過', JSON.stringify(out));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
     }
     // 世界書：大小寫不分的比對照常（同一段文字只轉一次小寫）
     {
@@ -3453,7 +3585,7 @@ function rawReq(method, url, headers = {}, body) {
       } catch (e) { out = { error: String(e.stdout || e.message).slice(-300) }; }
       ok(out.a && out.b === null && out.c && out.name === '改了' && out.n >= 61, '非同步自動備份：沒變時略過、有變動就建立，內容完整', JSON.stringify(out));
       ok(out.ticks > 0, '非同步自動備份：備份期間伺服器照常處理其他工作（不會整個停住）', JSON.stringify(out));
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTree(dir);
       const srv = fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8');
       ok(/startupBackupRun = backup\.startupBackupAsync/.test(srv) && /await startupBackupRun/.test(srv) && /await backup\.startupBackupAsync\(keep\)/.test(srv) && /await backup\.createBackupAsync\(\{ force: true, kind: 'manual' \}\)/.test(srv),
         '伺服器：啟動、關閉與手動備份都用非同步的版本；關閉前先等啟動時的備份做完');
@@ -3539,6 +3671,24 @@ function rawReq(method, url, headers = {}, body) {
       ok(/askCardStale\('角色卡'\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/editors.js'), 'utf8')) && /askCardStale\('世界書'\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/editors.js'), 'utf8'))
         && /askCardStale\('世界卡'\)/.test(fs.readFileSync(path.join(PROJ, 'public/js/world.js'), 'utf8')) && /仍要覆蓋[\s\S]*重新讀取|重新讀取[\s\S]*仍要覆蓋/.test(fs.readFileSync(path.join(PROJ, 'public/js/core.js'), 'utf8')),
         '三個編輯頁：被別處改過時跳出「取消／重新讀取／仍要覆蓋」');
+      {
+        // 世界書編輯：視窗和角色編輯一樣大；左側條目清單、右側編輯（世界書條目、記憶庫、預設狀態共用 sideListEditor）
+        const read = f => fs.readFileSync(path.join(PROJ, 'public', f), 'utf8');
+        const ed = read('js/editors.js'), core = read('js/core.js'), chatJs = read('js/chat.js'), css = read('style.css');
+        ok(/openModal\('編輯世界書'[\s\S]*?\{ wide: 'xl', fixed: true, back: openWorlds/.test(ed), '世界書編輯：視窗大小和角色編輯相同');
+        const sle = core.slice(core.indexOf('function sideListEditor(o)'));
+        ok(/draggable: 'true'/.test(sle) && /addEventListener\('drop'/.test(sle) && /function moveTo\(e, target, after/.test(sle) && /function shift\(dir\)/.test(sle)
+          && /btn\('chevron-up'/.test(sle) && /btn\('chevron-down'/.test(sle) && /btn\('trash-2'/.test(sle) && /class: 'se-x'/.test(sle),
+          '左側清單：可以拖曳換順序，右上角有上移、下移、刪除，清單上有 × 刪除');
+        ok(/h\('div', \{ class: 'se-side' \}, search, items, h\('div', \{ class: 'se-foot' \}, addBtn\)\)/.test(sle) && /\.se-list \{[^}]*overflow-y: auto/.test(css)
+          && /\.se-foot \{[^}]*flex: none/.test(css), '左側清單：搜尋欄在最上方，新增按鈕固定在最下方（不跟著清單捲動）');
+        ok(/\.se-pane \{[^}]*scrollbar-gutter: stable/.test(css), '右側編輯區：先留好捲軸的位置，欄位寬度不會跟著變');
+        ok(/function entriesEditor[\s\S]*?sideListEditor\(\{[\s\S]*?search: '搜尋條目/.test(ed) && /function openStatusPresetEditor[\s\S]*?sideListEditor\(\{[\s\S]*?addLabel: '新增分類'/.test(ed)
+          && /function archiveEditor[\s\S]*?sideListEditor\(\{[\s\S]*?search: '搜尋記憶庫/.test(chatJs), '世界書條目、預設狀態、記憶庫都用左側清單＋右側編輯');
+        ok(/class: 'wi-place'/.test(ed) && /\.form \.wi-place \.wi-num \{ width: 170px; \}/.test(css) && /depth\.disabled = pos\.value !== 'at_depth'/.test(ed),
+          '世界書條目：插入位置、深度、排序、遞迴設定排成一行；深度只在插入聊天紀錄時可以填');
+        ok(!/wi-chip/.test(ed + chatJs + css), '舊的橫向條目標籤已經拿掉');
+      }
       // 世界書與大世界一樣
       const wb = (await j('POST', '/api/worlds', { name: '版本世界書', entries: [] })).data;
       const wv = (await j('GET', `/api/worlds/${wb.id}`)).data;
@@ -3669,6 +3819,24 @@ function rawReq(method, url, headers = {}, body) {
       dc = (await j('GET', durl)).data;
       r = await j('POST', `${durl}/messages/0/delete`, { base_ver: dc.msg_ver });
       ok(r.data.memory_cleared && r.data.chat.memory === '' && r.data.chat.memory_prev?.text === '只記了第一則', '整理過的訊息全刪了：記憶清空，原本的留成上一版', JSON.stringify(r.data).slice(-150));
+      // 按「還原」：清掉的記憶跟著訊息一起換回來（不用重新整理，也不會只剩在「上一版」裡）
+      {
+        const box = r.data.chat.deleted.at(-1);
+        const calls0 = (await j('GET', durl)).data.usage?.calls || 0;
+        r = await j('POST', `${durl}/deleted/${box.id}/restore`, { base_ver: r.data.chat.msg_ver });
+        const c = r.data.chat;
+        ok(r.status === 200 && r.data.memory_restored === true && !r.data.memory_updating && c.memory === '只記了第一則' && c.memory_upto === 1
+          && c.messages[0].content === dc.messages[0].content && !c.memory_prev, '還原清空記憶的那次刪除：記憶也換回來', JSON.stringify({ s: r.status, mr: r.data.memory_restored, m: c.memory, u: c.memory_upto, p: c.memory_prev }));
+        ok(((await j('GET', durl)).data.usage?.calls || 0) === calls0, '換回記憶不用呼叫 API');
+        // 記憶在刪除之後又有新內容：還原時不蓋掉
+        dc = (await j('GET', durl)).data;
+        r = await j('POST', `${durl}/messages/0/delete`, { base_ver: dc.msg_ver });
+        const box2 = r.data.chat.deleted.at(-1);
+        await j('PUT', durl, { base_ver: r.data.chat.msg_ver, memory: '之後自己寫的記憶' });
+        dc = (await j('GET', durl)).data;
+        r = await j('POST', `${durl}/deleted/${box2.id}/restore`, { base_ver: dc.msg_ver });
+        ok(r.status === 200 && !r.data.memory_restored && r.data.chat.memory === '之後自己寫的記憶', '刪除之後又寫了新記憶：還原訊息時不蓋掉', JSON.stringify({ m: r.data.chat.memory, mr: r.data.memory_restored }));
+      }
       // 編輯已經整理進記憶的訊息：當下只提醒，記憶不動；下次生成完成後才從頭重新整理
       dc = (await j('GET', durl)).data;
       await j('PUT', durl, { base_ver: dc.msg_ver, messages: six, memory: '編輯前的記憶', memory_upto: 4, memory_cut: 0 });
@@ -3975,8 +4143,9 @@ function rawReq(method, url, headers = {}, body) {
       ok(/wide === 'xl' \? 'min\(1600px, 100%\)'/.test(core) && /\.modal-box\.xl\.fixed-size \{ height:/.test(css)
         && /角色設定：\$\{ch\.data\.name\}`.*wide: 'xl', fixed: true/.test(edJs)
         && /世界設定：\$\{w\.name\}`.*wide: 'xl', fixed: true/.test(worldJs)
-        && /對話設定：\$\{c\.title\}`.*wide: 'xl'/.test(chatJs),
-        '視窗尺寸：角色編輯、世界編輯、對話設定拉寬到 1600px，底部拉長');
+        && /對話設定：\$\{c\.title\}`.*\{ esc: true, wide: true, fixed: true \}/.test(chatJs)
+        && /'儲存'\)\)\], \{ wide: 'xl', fixed: true, dirty, back \}\)/.test(chatJs),
+        '視窗尺寸：角色編輯、世界編輯、記憶 1600px，對話設定 1100×975');
       // 點外面關閉：只有預覽與提示詞檢視；編輯器、對話設定不行
       const charDetail = optsOf(worldJs, /openModal\(d\.name, body, \[\], \{([^}]*)\}\)/);
       const worldDetail = optsOf(worldJs, /openModal\(w\.name, body, \[\], \{([^}]*)\}\)/);
@@ -4021,6 +4190,141 @@ function rawReq(method, url, headers = {}, body) {
 
     await j('PUT', '/api/settings', { memory_auto: before.memory_auto, memory_enabled: before.memory_enabled });
     await j('DELETE', `/api/characters/${ch.id}`);
+  }
+
+  // ---------- 訊息版本的雜湊：逐則計算，和以前整份 JSON.stringify(messages) 的結果一樣（舊畫面拿到的 msg_ver 照樣對得上） ----------
+  {
+    const crypto = require('crypto');
+    const hc = (await j('POST', '/api/characters', { data: { name: 'MSGVER', first_mes: '嗨' } })).data;
+    const hchat = (await j('POST', `/api/characters/${hc.id}/chats`, {})).data;
+    await j('POST', `/api/characters/${hc.id}/chats/${hchat.id}/messages`, { content: '第二則 "引號" 與 \\ 反斜線' });
+    const got = (await j('GET', `/api/characters/${hc.id}/chats/${hchat.id}`)).data;
+    const want = crypto.createHash('sha1').update(JSON.stringify(got.messages)).digest('hex').slice(0, 16);
+    ok(got.msg_ver === want, '訊息版本：逐則計算的雜湊和整份 JSON 的一樣', `${got.msg_ver} / ${want}`);
+    // 一般送出（不用先壓縮、不是大世界）：開頭不另外先存一次，回覆照樣完整存好
+    const g = await (await fetch(B + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ char_id: hc.id, chat_id: hchat.id, user_message: '你好' }) })).text();
+    const after = (await j('GET', `/api/characters/${hc.id}/chats/${hchat.id}`)).data;
+    ok(/"type":"done"/.test(g) && after.messages.at(-2).content === '你好' && after.messages.at(-1).role === 'assistant' && after.messages.at(-1).content.trim() && !after.messages.some(m => m.gen_pending),
+      '一般送出：你的訊息與回覆都存好', JSON.stringify(after.messages.slice(-2)).slice(0, 200));
+    await j('DELETE', `/api/characters/${hc.id}`);
+  }
+  // ---------- 還原、匯入前自動留的備份：只留最近 RESTORE_KEEP 份（以前一直累積） ----------
+  {
+    const BKD = path.join(TD, 'backups');
+    const src = bk.backupStatus().items[0];
+    const fakes = Array.from({ length: bk.RESTORE_KEEP + 3 }, (_, k) => `backup-2020010${k + 1}-000000-restore.tavern`);
+    for (const n of fakes) fs.copyFileSync(path.join(BKD, src.name), path.join(BKD, n));
+    const manualFake = 'backup-20200101-000000-manual.tavern';
+    fs.copyFileSync(path.join(BKD, src.name), path.join(BKD, manualFake));
+    bk.startupBackup(0); // 自動備份關閉時一樣會整理還原前的備份
+    const restores = bk.backupStatus().items.filter(b => b.kind === 'restore').map(b => b.name);
+    ok(restores.length === bk.RESTORE_KEEP && !restores.includes(fakes[0]) && fs.existsSync(path.join(BKD, manualFake)),
+      `還原前的備份只留最近 ${bk.RESTORE_KEEP} 份（最舊的先刪），手動備份不動`, JSON.stringify(restores));
+    for (const n of [...fakes, manualFake]) rmTree(path.join(BKD, n));
+    const srvJs = fs.readFileSync(path.join(PROJ, 'server.js'), 'utf8');
+    ok(/await withRestoreLock\(\(\) => backup\.restoreAsync\(bundle\)\)/.test(srvJs) && /backup\.restoreAsync\(bundle, \{ keepConnection: true \}\)/.test(srvJs)
+      && /if \(restoring && pathname\.startsWith\('\/api\/'\) && req\.method !== 'GET'/.test(srvJs) && !/backup\.restore\(/.test(srvJs),
+      '還原與匯入：非同步進行，期間擋下其他會改資料的請求');
+  }
+  // ---------- settings.json 讀不到或損毀：設定以預設值顯示，但不拿預設值呼叫 AI（金鑰不會被送到預設的 API 位址） ----------
+  {
+    const os = require('os'), { execFileSync } = require('child_process');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-settings2-'));
+    const script = `
+      const fs = require('fs'), path = require('path');
+      const store = require(${JSON.stringify(path.join(PROJ, 'lib/storage.js'))});
+      const { streamChat } = require(${JSON.stringify(path.join(PROJ, 'lib/providers.js'))});
+      const SF = path.join(process.env.TAVERN_DATA_DIR, 'settings.json');
+      const okBefore = store.settingsProblem();
+      fs.writeFileSync(SF, '{壞掉');
+      const broken = store.settingsProblem();
+      let err = null;
+      streamChat({ settings: store.getSettings(), messages: [{ role: 'user', content: 'hi' }], onText() {} }).catch(e => { err = e; }).finally(() => {
+        fs.writeFileSync(SF, JSON.stringify({ user_name: 'Back' }));
+        console.log(JSON.stringify({ okBefore, broken, status: err && err.status, msg: err && err.message, after: store.settingsProblem(), name: store.getSettings().user_name }));
+      });`;
+    let out = {};
+    try {
+      out = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: PROJ, encoding: 'utf8',
+        env: { ...process.env, TAVERN_DATA_DIR: path.join(dir, 'data'), TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json'), OPENAI_API_KEY: 'sk-test-not-real' } }).trim().split('\n').pop());
+    } catch (e) { out = { error: String(e.stdout || e.message).slice(-300) }; }
+    ok(out.okBefore === '' && /損毀/.test(out.broken) && out.status === 503 && /暫停呼叫 AI/.test(out.msg) && out.after === '' && out.name === 'Back',
+      'settings.json 損毀時暫停呼叫 AI（不用預設的 API 位址送出金鑰），修好後恢復', JSON.stringify(out));
+    rmTree(dir);
+  }
+  // ---------- 區網：所有位址加起來錯太多次，整個區網登入暫停；IPv6 以網段計算 ----------
+  {
+    const { createLanAuth, addrKey } = require(path.join(PROJ, 'lib/lan-auth.js'));
+    const os = require('os');
+    const codeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-lan2-'));
+    const la = createLanAuth({ file: path.join(codeDir, 'code.txt'), fixed: '246810' });
+    const fakeReq = (ip, code) => ({ method: 'POST', headers: {}, socket: { remoteAddress: ip }, async *[Symbol.asyncIterator]() { yield Buffer.from('code=' + code); } });
+    const statusOf = async (ip, code) => { let st = 0; await la.handle(fakeReq(ip, code), { writeHead(x) { st = x; }, end() {} }, '/lan-login', false); return st; };
+    const warn0 = console.warn; console.warn = () => {};
+    try { for (let k = 0; k < 30; k++) await statusOf(`10.1.${k}.1`, '000000'); } finally { console.warn = warn0; }
+    ok(la.locked() && (await statusOf('10.2.0.1', '246810')) === 429, '區網：所有位址加起來錯 30 次，連正確的存取碼也要等（換位址也猜不完）');
+    ok(addrKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd') === addrKey('2001:db8:1:2::9') && addrKey('::ffff:192.168.1.5') === '192.168.1.5' && addrKey('192.168.1.5') !== addrKey('192.168.1.6'),
+      '區網：IPv6 同一個網段算同一個來源，IPv4 各自計算');
+    rmTree(codeDir);
+  }
+  // ---------- 大型上傳（.charx、表情包 ZIP、匯入全部資料）一次只處理一個 ----------
+  {
+    const http = require('http');
+    const bc = (await j('POST', '/api/characters', { data: { name: 'BIGUP' } })).data;
+    const u = new URL(B);
+    let firstStatus = 0;
+    const first = new Promise(resolve => {
+      const rq = http.request({ host: u.hostname, port: u.port, method: 'POST', path: `/api/characters/${bc.id}/expressions/zip?on_conflict=skip` }, rs => { firstStatus = rs.statusCode; rs.resume(); rs.on('end', resolve); });
+      rq.on('error', resolve);
+      rq.write(Buffer.alloc(1024)); // 先送一點，還沒送完
+      setTimeout(async () => {
+        const second = await fetch(B + `/api/characters/${bc.id}/expressions/zip`, { method: 'POST', body: Buffer.alloc(10) });
+        const body = await second.json();
+        ok(second.status === 429 && /另一個大型檔案/.test(body.error), '大型上傳：同時只處理一個，第二個收到「請等它完成」', second.status);
+        rq.end();
+      }, 300);
+    });
+    await first;
+    const third = await fetch(B + `/api/characters/${bc.id}/expressions/zip`, { method: 'POST', body: Buffer.alloc(10) });
+    ok(firstStatus === 400 && third.status === 400, '大型上傳：前一個處理完就放開（壞掉的 ZIP 照常回 400）', `${firstStatus} / ${third.status}`);
+    await j('DELETE', `/api/characters/${bc.id}`);
+  }
+  // ---------- 清掉沒用到的匯出 ----------
+  {
+    ok(!('CACHE_DIRS' in require(path.join(PROJ, 'lib/app-cache.js'))) && !('TITLE_MAX' in require(path.join(PROJ, 'lib/memory.js')))
+      && !('verParts' in require(path.join(PROJ, 'lib/version.js'))), '沒有任何地方用到的匯出已拿掉');
+  }
+  // ---------- 訊息的版本欄位格式不對（手改過的檔案、舊備份、直接呼叫 API）：讀取與存檔時整理，重新生成不會卡住 ----------
+  {
+    const fc = (await j('POST', '/api/characters', { data: { name: 'FIX_SWIPES', first_mes: '嗨' } })).data;
+    const chat = (await j('POST', `/api/characters/${fc.id}/chats`, {})).data;
+    const url = `/api/characters/${fc.id}/chats/${chat.id}`;
+    let r = await j('PUT', `${url}/messages/0`, { message: { ...chat.messages[0], swipes: 'abc', swipe_status: 'x' } });
+    let m = (await j('GET', url)).data.messages[0];
+    ok(r.status === 200 && !('swipes' in m) && !('swipe_status' in m) && m.content === chat.messages[0].content, '單則存檔：swipes 不是清單時拿掉，只留 content', JSON.stringify(m));
+    const cur = (await j('GET', url)).data;
+    r = await j('PUT', url, { base_ver: cur.msg_ver, messages: [{ role: 'assistant', content: 'B', swipes: ['A', 'B', 7], swipe_id: 9, time: 1 }] });
+    m = (await j('GET', url)).data.messages[0];
+    ok(r.status === 200 && m.swipes.join() === 'A,B,7' && m.swipe_id === 2, '整份存檔：swipes 裡的數字轉成文字，超出範圍的 swipe_id 改成最後一個', JSON.stringify(m));
+    // 檔案裡本來就壞掉的：讀取時整理，重新生成照常完成
+    const file = path.join(TD, 'char', fs.readdirSync(path.join(TD, 'char')).find(d => d.endsWith(fc.id)), 'chats', chat.id + '.json');
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw.messages[0] = { role: 'assistant', content: '壞掉的', swipes: 'abc', swipe_id: 0, time: 1 };
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const g = await (await fetch(B + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ char_id: fc.id, chat_id: chat.id, mode: 'regenerate' }) })).text();
+    m = (await j('GET', url)).data.messages[0];
+    ok(/"type":"done"/.test(g) && !/is not a function/.test(g) && Array.isArray(m.swipes) && m.swipes.length === 2 && m.swipe_id === 1, '檔案裡 swipes 壞掉的訊息：重新生成照常完成', g.slice(-200));
+    await j('DELETE', `/api/characters/${fc.id}`);
+  }
+  // ---------- 預覽伺服器：資料、內附的 Node.js、瀏覽器快取都放在暫存資料夾；每次從乾淨的資料開始 ----------
+  {
+    const pv = fs.readFileSync(path.join(PROJ, 'tools/preview.js'), 'utf8');
+    ok(['TAVERN_DATA_DIR', 'TAVERN_CONFIG', 'TAVERN_WINDOW_FILE', 'TAVERN_DOWNLOAD_DIR', 'TAVERN_PROFILE_DIR', 'TAVERN_RUNTIME_DIR'].every(k => new RegExp(`process\\.env\\.${k} \\|\\|= path\\.join\\(dir,`).test(pv)),
+      '預覽伺服器：所有資料位置（含內附的 Node.js）都指到預覽資料夾，不碰專案的 userdata、runtime、data');
+    ok(/TAVERN_PREVIEW_KEEP/.test(pv) && /!custom && .*!\(await portInUse/.test(pv) && /removePath\(dir/.test(pv),
+      '預覽伺服器：每次從乾淨的資料開始（自己指定的資料夾、埠上已經有預覽在跑、設了 TAVERN_PREVIEW_KEEP 時不清）');
+    const chatJs = fs.readFileSync(path.join(PROJ, 'public/js/chat.js'), 'utf8');
+    ok(/if \(!st\) \{ if \(\+\+fails >= 5\) break; continue; \}/.test(chatJs), '記憶狀態輪詢：一時問不到不算整理完，連續 5 次才放棄');
   }
 
   console.log(`\n${pass} passed, ${failN} failed`);

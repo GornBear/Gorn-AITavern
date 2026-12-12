@@ -91,12 +91,153 @@ async function openBigWorldEditor(id, { back } = {}) {
   };
   await Promise.all(d.members.map(m => loadCard(m.id)));
   const cover = { url: null, remove: false };
-  // 狀態欄的欄位（所有成員共用角色欄位、玩家欄位一份；和角色卡的格式相同）
-  const statusLists = {
-    char_fields: structuredClone(Array.isArray(d.status?.char_fields) ? d.status.char_fields : []),
-    user_fields: structuredClone(Array.isArray(d.status?.user_fields) ? d.status.user_fields : []),
+  const charOf = mid => state.chars.find(c => c.id === mid);
+  // ---------- 狀態欄（格式和角色卡相同）：玩家欄位一份；角色欄位每位角色各自一份 ----------
+  // 所有角色同步（舊世界卡沒有這個欄位＝開啟，和以前一樣共用 sharedFields；新世界預設關閉）。
+  // 同步關閉時每位角色用自己的 m.status_fields（加入角色時帶入角色卡的欄位）
+  let statusSync = isNew ? false : d.status_sync !== false;
+  let sharedFields = structuredClone(Array.isArray(d.status?.char_fields) ? d.status.char_fields : []);
+  for (const m of d.members) m.status_fields = structuredClone(Array.isArray(m.status_fields) ? m.status_fields : sharedFields);
+  const statusLists = { char_fields: [], user_fields: structuredClone(Array.isArray(d.status?.user_fields) ? d.status.user_fields : []) };
+  let statusSel = d.members[0]?.id || null; // 狀態欄分頁正在編輯哪位角色
+  // 打開時所有角色欄位用過的 key：新增欄位時避開（舊對話裡可能還存著那些 key 的數值，避免顯示到新欄位上）
+  const seenKeys = new Set([...sharedFields, ...d.members.flatMap(m => m.status_fields)].map(x => x.key));
+  const usedKeys = () => new Set([...seenKeys, ...sharedFields.map(x => x.key), ...d.members.flatMap(m => (m.status_fields || []).map(x => x.key))]);
+  const statusMember = () => d.members.find(m => m.id === statusSel) || null;
+  const memberName = m => (charOf(m.id) || m).name;
+  const cardStatus = mid => {
+    const s = cardCache[mid]?.data?.extensions?.ai_tavern_status;
+    return { char: Array.isArray(s?.char_fields) ? s.char_fields : [], user: Array.isArray(s?.user_fields) ? s.user_fields : [] };
   };
-  const statusEd = statusFieldsEditor(statusLists, { world: true });
+  // 比較兩份欄位是否相同（不管 key）
+  const fieldsSig = list => JSON.stringify(list.map(x => [String(x.name || '').trim(), x.type, x.max ?? '', x.hint || '', String(x.initial ?? '')]));
+  /**
+   * 用另一份欄位取代時，重新決定 key：已存在對話裡的數值是用 key 對應的，
+   * 同名的欄位沿用原本的 key（數值接得上），其他的換成沒用過的 key（不會把舊欄位的數值顯示在新欄位上）
+   */
+  const adoptKeys = (fields, olds) => {
+    const nm = x => String(x.name || '').trim();
+    const used = new Set([...olds.flat().map(x => x.key), ...seenKeys]), taken = new Set();
+    const out = fields.map(src => {
+      const x = structuredClone(src), keys = new Set(olds.flatMap(l => l.filter(o => nm(o) === nm(x)).map(o => o.key)));
+      const k = keys.size === 1 ? [...keys][0] : '';
+      const clash = k && olds.some(l => l.some(o => o.key === k && nm(o) !== nm(x)));
+      x.key = k && !clash && !taken.has(k) ? k : '';
+      if (x.key) taken.add(x.key);
+      return x;
+    });
+    let n = 1;
+    for (const x of out) if (!x.key) { while (used.has('f' + n) || taken.has('f' + n)) n++; x.key = 'f' + n; taken.add(x.key); }
+    return out;
+  };
+  /** 角色卡的玩家欄位：同名的略過，加到世界的玩家欄位（最多 STATUS_LIMITS.fields 個）。回傳加了幾個 */
+  const mergeUserFields = mid => {
+    let added = 0;
+    for (const src of cardStatus(mid).user) {
+      const list = statusLists.user_fields;
+      if (list.length >= STATUS_LIMITS.fields || list.some(x => String(x.name || '').trim() === String(src.name || '').trim())) continue;
+      let n = 1; while (list.some(x => x.key === 'u' + n)) n++;
+      list.push({ ...structuredClone(src), key: 'u' + n }); added++;
+    }
+    return added;
+  };
+  const statusMembersBox = h('div', { class: 'member-edit sf-members' });
+  // 「所有角色同步」：滑條式開關（和世界書條目的停用／啟用相同樣式），開啟綠色、關閉紅色
+  const syncOpts = [['off', '關閉'], ['on', '開啟']].map(([v, label]) => h('span', { 'data-v': v }, label));
+  const syncPill = h('span', { class: 'es-pill', 'aria-hidden': 'true' });
+  const syncSwitch = h('button', { type: 'button', class: 'enable-switch sf-sync-switch', role: 'switch', 'aria-label': '所有角色同步',
+    title: '開啟：所有角色共用同一份角色欄位，修改會套用到每位角色。關閉：每位角色各自設定',
+    onclick: () => toggleSync().catch(fail) }, syncPill, ...syncOpts);
+  /** 開關的顏色與色塊位置：先換顏色，再滑過去（還沒顯示在畫面上時等 ResizeObserver） */
+  const paintSync = animate => {
+    const t = syncOpts.find(o => (o.dataset.v === 'on') === statusSync);
+    for (const o of syncOpts) o.classList.toggle('on', o === t);
+    syncSwitch.classList.toggle('is-off', !statusSync);
+    syncSwitch.setAttribute('aria-checked', String(statusSync));
+    if (!t.offsetWidth) return;
+    syncPill.classList.toggle('no-anim', !animate || !motionOn());
+    syncPill.style.width = t.offsetWidth + 'px';
+    syncPill.style.transform = `translateX(${t.offsetLeft}px)`;
+  };
+  new ResizeObserver(() => paintSync(false)).observe(syncSwitch);
+  const statusNote = h('span', { class: 'muted small-note' });
+  const reloadBtn = h('button', { type: 'button', class: 'small', title: '用這位角色的角色卡目前的狀態欄位，取代這裡的設定（角色卡改過狀態欄時用）',
+    onclick: () => reloadFromCard().catch(fail) }, ic('refresh-cw', '重新帶入角色卡的欄位'));
+  const statusTop = h('div', { class: 'sf-world' },
+    h('div', { class: 'sf-world-row' },
+      h('b', { class: 'sf-sync-label' }, '所有角色同步'), syncSwitch,
+      statusNote, h('span', { class: 'grow' }), reloadBtn),
+    statusMembersBox);
+  const statusEd = statusFieldsEditor(statusLists, { world: true, top: statusTop, reservedKeys: usedKeys,
+    charTitle: () => (statusSync ? '所有角色的狀態（同步中：修改會套用到每位角色）' : statusMember() ? `${memberName(statusMember())} 的狀態` : null) });
+  /** 重畫狀態欄分頁：角色欄位換成目前選的角色（同步時是共用的那份） */
+  function renderStatus() {
+    if (!d.members.some(m => m.id === statusSel)) statusSel = d.members[0]?.id || null;
+    statusLists.char_fields = statusSync ? sharedFields : statusMember()?.status_fields || [];
+    paintSync(true);
+    reloadBtn.hidden = !statusMember();
+    statusNote.textContent = statusSync
+      ? '開啟中：所有角色共用同一份角色欄位。關閉後每位角色可以各自設定（保留目前的欄位）。'
+      : '關閉中：每位角色各自設定。開啟時會用目前選的角色的欄位同步到其他角色。';
+    statusMembersBox.replaceChildren(...(d.members.length ? d.members.map(m => {
+      const c = charOf(m.id) || m;
+      const a = avatarEl({ ...c, id: m.id }, 'm-av' + (statusSel === m.id ? ' selected' : ''));
+      a.title = statusSync ? `${c.name}（同步中，所有角色的欄位相同）` : `編輯 ${c.name} 的狀態欄位`;
+      a.onclick = () => { statusSel = m.id; renderStatus(); };
+      const n = (statusSync ? sharedFields : m.status_fields || []).length;
+      return h('div', { class: 'member-chip' }, a, h('span', {}, c.name), h('span', { class: 'muted sf-count' }, n ? `${n} 個欄位` : '沒有欄位'));
+    }) : [h('p', { class: 'muted small-note' }, '還沒有角色。在「基本」分頁加入角色後，會先帶入角色卡的狀態欄位，再到這裡修改。')]));
+    statusEd.refresh();
+  }
+  async function toggleSync() {
+    if (statusSync) {
+      // 關閉：每位角色各自拿一份目前共用的欄位（保留已經改好的）
+      for (const m of d.members) m.status_fields = structuredClone(sharedFields);
+      statusSync = false;
+      return renderStatus();
+    }
+    const cur = statusMember();
+    const others = d.members.filter(m => m !== cur && fieldsSig(m.status_fields || []) !== fieldsSig(cur?.status_fields || []));
+    if (cur && others.length && !await askConfirm(`各角色的狀態欄位不一樣。\n開啟同步會用「${memberName(cur)}」目前的欄位，取代${others.map(memberName).join('、')}的欄位。\n\n之後修改會套用到所有角色；關閉同步時會保留當時的欄位。`, { okText: '開啟同步' })) return;
+    if (cur) sharedFields = adoptKeys(cur.status_fields || [], d.members.map(m => m.status_fields || []));
+    statusSync = true;
+    renderStatus();
+  }
+  /** 「重新帶入角色卡的欄位」：用角色卡目前的欄位取代（同步中＝取代所有角色的） */
+  async function reloadFromCard() {
+    const m = statusMember();
+    if (!m) return;
+    await loadCard(m.id);
+    if (!cardCache[m.id]) return toast('讀不到這張角色卡', true);
+    const fields = cardStatus(m.id).char, name = memberName(m);
+    const what = statusSync ? '所有角色目前的角色欄位' : `「${name}」目前的角色欄位`;
+    if (!await askConfirm(fields.length
+      ? `用「${name}」角色卡的 ${fields.length} 個狀態欄位，取代${what}？\n角色卡的玩家欄位會加到這個世界的玩家欄位（同名的略過）。`
+      : `「${name}」的角色卡沒有角色狀態欄位，${what}會被清空。\n要繼續嗎？`, { okText: '重新帶入' })) return;
+    if (statusSync) sharedFields = adoptKeys(fields, [sharedFields]);
+    else m.status_fields = adoptKeys(fields, [m.status_fields || []]);
+    const added = mergeUserFields(m.id);
+    renderStatus();
+    toast(`已帶入「${name}」角色卡的狀態欄位` + (added ? `，玩家欄位加入 ${added} 個` : ''));
+  }
+  /**
+   * 剛加入的角色：帶入角色卡的狀態欄位。同步中、而且角色卡的欄位和共用的不一樣時，問要套用共用的還是關閉同步
+   */
+  async function adoptMemberStatus(m) {
+    const card = cardStatus(m.id), name = memberName(m);
+    m.status_fields = structuredClone(card.char);
+    if (statusSync && card.char.length && fieldsSig(card.char) !== fieldsSig(sharedFields)) {
+      const off = await askConfirm(`「${name}」的角色卡有自己的狀態欄位（${card.char.map(x => x.name).join('、')}），和目前「所有角色同步」的欄位不一樣。\n\n關閉同步：${name} 用角色卡的欄位，其他角色保留目前的欄位，之後各自設定。\n使用共用欄位：${name} 也用目前所有角色共用的欄位。`,
+        { okText: '關閉同步', cancelText: '使用共用欄位' });
+      if (off) {
+        for (const x of d.members) if (x !== m) x.status_fields = structuredClone(sharedFields);
+        statusSync = false;
+      }
+    }
+    const added = mergeUserFields(m.id);
+    if (!statusSync) statusSel = m.id;
+    if (card.char.length || added) toast(`已帶入「${name}」角色卡的狀態欄位` + (statusSync ? '（同步中，使用共用欄位）' : '') + (added ? `，玩家欄位加入 ${added} 個` : ''));
+  }
   const f = {};
   const field = fieldMaker(f, d);
 
@@ -116,7 +257,6 @@ async function openBigWorldEditor(id, { back } = {}) {
   let selected = null;
   const membersBox = h('div', { class: 'member-edit' });
   const memberPanel = h('div', { class: 'member-panel' });
-  const charOf = mid => state.chars.find(c => c.id === mid);
   const renderMembers = () => {
     membersBox.innerHTML = '';
     membersBox.append(h('button', { type: 'button', class: 'add-member', title: '加入角色', onclick: openPicker }, icon('plus')));
@@ -130,6 +270,7 @@ async function openBigWorldEditor(id, { back } = {}) {
     renderPanel();
     renderMemberBooks();
     renderOpening(); // 開場白的發言者選單跟著成員更新
+    renderStatus(); // 狀態欄分頁的頭像列跟著成員更新
   };
 
   // 世界書分頁：角色卡帶來的（可開關）＋世界專屬的
@@ -274,9 +415,12 @@ async function openBigWorldEditor(id, { back } = {}) {
     let close;
     for (const c of avail) {
       list.append(h('button', { type: 'button', class: 'pick-item', onclick: async () => {
-        d.members.push({ id: c.id, name: c.name, sys_mode: 'full', sys_custom: '', book_embedded: true, book_linked: true });
+        const m = { id: c.id, name: c.name, sys_mode: 'full', sys_custom: '', book_embedded: true, book_linked: true, status_fields: [] };
+        d.members.push(m);
         selected = c.id; close();
-        await loadCard(c.id); renderMembers();
+        await loadCard(c.id);
+        await adoptMemberStatus(m).catch(fail); // 帶入角色卡的狀態欄位
+        renderMembers();
       } }, avatarEl(c, 'm-av'), h('span', {}, c.name)));
     }
     if (!avail.length) list.append(h('p', { class: 'muted' }, state.chars.length ? '所有角色都已經加入了。' : '還沒有角色，請先到首頁匯入或建立角色。'));
@@ -452,10 +596,14 @@ async function openBigWorldEditor(id, { back } = {}) {
       allow_interrupt: f.allow_interrupt.checked, cut_interrupt: f.cut_interrupt.checked,
       interrupt_rate: Math.min(100, Math.max(0, +f.interrupt_rate.value || 0)),
       members: d.members.map(m => ({ id: m.id, sys_mode: m.sys_mode || 'full', sys_custom: m.sys_custom || '', public_info: m.public_info || '',
-        book_embedded: m.book_embedded !== false, book_linked: m.book_linked !== false, book_off: m.book_off || [] })),
+        book_embedded: m.book_embedded !== false, book_linked: m.book_linked !== false, book_off: m.book_off || [],
+        // 狀態欄：同步關閉時才存每位角色自己的欄位（同步時用共用的 status.char_fields）
+        ...(statusSync ? {} : { status_fields: structuredClone(m.status_fields || []) }) })),
       world_ids: worldBookChecks.map(l => $('input', l)).filter(i => i.checked).map(i => i.value),
       character_book: wbook.entries.length ? { ...wbook, name: wbook.name || f.name.value.trim() } : null,
-      status: statusLists.char_fields.length || statusLists.user_fields.length ? structuredClone(statusLists) : null,
+      status: (statusSync && sharedFields.length) || statusLists.user_fields.length
+        ? structuredClone({ char_fields: statusSync ? sharedFields : [], user_fields: statusLists.user_fields }) : null,
+      status_sync: statusSync,
   });
   const snap = () => JSON.stringify([collect(), cover.url || null, !!cover.remove]);
   let baseline = '';
@@ -466,7 +614,9 @@ async function openBigWorldEditor(id, { back } = {}) {
     if (saving) return;
     const data = collect();
     if (!data.name) return toast('請輸入世界名稱', true);
-    const statusErrs = statusEd.check();
+    // 狀態欄：同步時檢查共用的欄位，關閉時檢查每位角色各自的欄位
+    const statusErrs = [...statusListErrors({ char_fields: statusSync ? sharedFields : [], user_fields: statusLists.user_fields }),
+      ...(statusSync ? [] : d.members.flatMap(m => statusListErrors({ char_fields: m.status_fields || [], user_fields: [] }, `「${memberName(m)}」的`)))];
     if (statusErrs.length) return toastErrors(statusErrs, '（在「狀態欄」分頁）');
     saving = true;
     try {

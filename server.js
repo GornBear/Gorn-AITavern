@@ -10,7 +10,7 @@ const png = require('./lib/png');
 const { normalizeCard, normalizeBook, toV2, toV3, cardOpenings, isPlainOpening, EXPR_KEY } = require('./lib/cards');
 const expr = require('./lib/expressions');
 const { statusDefOf, hasStatusFields, initialStatus, currentStatus, applyReplyStatus, swipeStatus, cleanStatusDef, statusNote, cleanManualEdit, applyManualStatus,
-  worldDefOf, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags, STATUS_PRESETS, cleanPresets } = require('./lib/status');
+  worldDefOf, memberDef, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags, STATUS_PRESETS, cleanPresets } = require('./lib/status');
 const { isNewerVersion } = require('./lib/version');
 const { buildPrompt, buildWorldPrompt, substitute, estimateTokens, memoryCutIndex, npcLabel, LANGUAGES, languageNote } = require('./lib/prompt');
 const memlib = require('./lib/memory');
@@ -58,6 +58,20 @@ function readBody(req, max = MAX_BODY) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+/**
+ * 大型上傳（.charx 角色卡、表情包 ZIP、匯入全部資料）一次只處理一個：每個都可能佔用好幾百 MB 記憶體，
+ * 區網裡的裝置同時送好幾個會把記憶體吃光。這次的回應送出（或連線中斷）後才放開
+ */
+let bigUploadBusy = false;
+function readBigBody(req, res, max) {
+  if (bigUploadBusy) {
+    req.resume(); // 內容讀掉丟棄：瀏覽器才收得到下面的錯誤訊息（直接切斷的話只會看到「Failed to fetch」）
+    throw Object.assign(new Error('另一個大型檔案正在上傳或處理，請等它完成再試'), { status: 429 });
+  }
+  bigUploadBusy = true;
+  res.once('close', () => { bigUploadBusy = false; });
+  return readBody(req, max);
 }
 async function readJsonBody(req) {
   const b = await readBody(req);
@@ -144,7 +158,7 @@ function resolveOwner(key) {
     const speakerName = id => id === 'narrator' || !id ? '旁白' : members.find(m => m.id === id)?.card.name || '（已離開的角色）';
     return {
       kind: 'world', name: w.name, settings, world: w, members, speakerName,
-      status: worldDefOf(w), // 狀態欄：世界卡上的欄位定義（所有成員共用角色欄位）
+      status: worldDefOf(w), // 狀態欄：世界卡上的欄位定義（玩家欄位一份；角色欄位每位角色各自一份，見 lib/status.js）
       hasStatus: () => hasStatusFields(worldDefOf(w)) || members.some(m => m.exprs.length),
       current: (msgs, exclude) => worldCurrentStatus(msgs, exclude), // 目前狀態：每個角色各自往回找
       // 除了自己以外的所有發言者名稱（用來截掉模型替別人寫的台詞）
@@ -391,6 +405,34 @@ function shiftOnInsert(chat, j, k, d) {
   }
   return gap;
 }
+/**
+ * 還原的這筆刪除當初把記憶整個清空了（整理過的訊息全刪掉，見 autoResummarize 的 'cleared'，框上記著 mem_cleared）：
+ * 訊息放回第 at 則之後，記憶也換回刪除前的那一版（上一版），進度回到「放回的訊息裡整理過的那幾則之後」。
+ * 刪除之後記憶又整理出新內容、或上一版已經不是那一份時不動。回傳有沒有換回來
+ */
+function restoreClearedMemory(chat, d, at) {
+  const prev = chat.memory_prev, mc = d.mem_cleared;
+  if (!mc || typeof mc !== 'object' || !prev || chat.memory?.trim() || chat.memory_upto) return false;
+  if (prev.time !== mc.time) return false;
+  keepMemoryPrev(chat); // 清空之後手動加的記憶庫條目：留成上一版，不會不見
+  if (chat.memory_prev === prev) delete chat.memory_prev;
+  const len = chat.messages.length;
+  const n = Math.max(0, Math.min(delCount(d), Number(mc.mem) || 0)), c = Math.max(0, Math.min(n, Number(mc.cut) || 0));
+  chat.memory = String(prev.text || '');
+  chat.memory_upto = Math.min(at + n, len);
+  chat.memory_cut = Math.min(at + c, len);
+  if (Array.isArray(prev.archive)) {
+    // 記憶庫條目的來源範圍：上一版記的是刪除後移動過的，刪除時框上記了原本的範圍（arc），放回去
+    const rec = new Map((d.arc || []).map(([id, f, t]) => [id, [f, t]]));
+    chat.memory_archive = structuredClone(prev.archive);
+    for (const e of chat.memory_archive) if (rec.has(e.id) && e.from != null && e.to != null) [e.from, e.to] = rec.get(e.id).map(v => v - d.i + at);
+    memlib.shiftArchive(chat, v => Math.max(0, Math.min(v, len)));
+    if (!chat.memory_archive.length) delete chat.memory_archive;
+  }
+  chat.memory_updated = Date.now();
+  delete chat.memory_partial; delete chat.memory_error; delete chat.memory_stale;
+  return true;
+}
 /** 整段對話換掉訊息（清空聊天以外，例如從較舊的回應重新生成時刪掉之後的訊息）：框的位置不能超過訊息數 */
 function clampDeleted(chat) {
   if (!Array.isArray(chat.deleted)) return;
@@ -610,10 +652,10 @@ async function handleGenerate(req, res) {
   const save = () => {
     if (job.deleted) return false;
     const st = store.chatStat(char_id, chat_id);
-    if (!st) return false; // 對話已被刪除
-    if (!lastWrite || st.mtimeMs !== lastWrite.mtimeMs || st.size !== lastWrite.size) {
-      let fresh;
-      try { fresh = store.getChat(char_id, chat_id); } catch { return false; } // 對話已被刪除
+    if (!st || !lastWrite || st.mtimeMs !== lastWrite.mtimeMs || st.size !== lastWrite.size) {
+      // 只有檔案真的不在了才當成「對話已被刪除」；暫時被鎖住會重試，還是讀不到就丟出錯誤（畫面會顯示，不會默默沒存到）
+      const fresh = store.readChatForSave(char_id, chat_id);
+      if (!fresh) return false; // 對話已被刪除
       chat.title = fresh.title;
       for (const k of MEMORY_KEYS) chat[k] = fresh[k];
       for (const k of CHAT_SETTING_KEYS) { if (k in fresh) chat[k] = fresh[k]; else delete chat[k]; }
@@ -713,17 +755,20 @@ async function handleGenerate(req, res) {
     if (turns && speaker) text = cleanSpeakerText(ownerUsesStatus(owner) ? extractTags(text).text : text, owner.speakerName(speaker), owner.otherNames(speaker));
     finalize(target, prefix, text);
     settleStatus(owner, chat, target, prefix, src);
-    save();
+    // 先清掉 current 再存檔：存檔失敗時，下面的錯誤處理只要再存一次，不會把已經整理好的內容（拿掉標籤、截掉替別人寫的台詞）又用原文蓋回去
     current = null;
+    save();
     emit({ type: 'msg_end', message_index: chat.messages.indexOf(target), message: target });
     lastResult = result;
     return result;
   };
 
   try {
-    save(); // 先存下你剛送出的訊息：導演規劃期間切走再回來時，畫面上也看得到
     // 上下文壓縮：聊天紀錄超過門檻時，先把較舊的對話整理進記憶（通常生成完就已經在背景做好，這裡只是保險）
     const cut = planCompress(chat, owner);
+    // 先存下你剛送出的訊息：要先壓縮或等導演規劃時（會等一陣子），切走再回來畫面上也看得到。
+    // 其他情況下面馬上就會存一次（加上空白的回覆），不用多寫一次整個對話檔（長對話每次存檔都是整份重寫）
+    if (cut || turns) save();
     if (cut) {
       job.phase = 'compress';
       emit({ type: 'compress', status: 'start' });
@@ -830,7 +875,9 @@ async function handleGenerate(req, res) {
     } catch (e) { saveErr = e; console.warn('[generate] 存檔失敗：', e.message || e); } // 存檔失敗也一定要結束這次生成，不然這段對話會一直卡在「生成中」
     if (job.ac.signal.aborted && !saveErr) finish({ type: 'done', stopped: true, chat: chatOut() });
     else {
-      const msg = saveErr ? `存檔失敗（${saveErr.message || saveErr}），已產生的內容可能沒有存到；檔案可能被防毒軟體或雲端同步鎖住，請稍後再試` : err.message || String(err);
+      const msg = saveErr ? `存檔失敗（${saveErr.message || saveErr}），已產生的內容可能沒有存到；檔案可能被防毒軟體或雲端同步鎖住，請稍後再試`
+        : err.code === 'chat_locked' ? '存檔時對話檔暫時被其他程式（防毒軟體、雲端同步）鎖住，已再試一次並存好。畫面上的內容如果有缺漏，請重新整理頁面'
+        : err.message || String(err);
       if (!saveErr) console.warn('[generate]', msg);
       finish({ type: 'error', error: msg, chat: chatOut() });
     }
@@ -1571,12 +1618,27 @@ route('POST', '/api/backups', async (req, res) => {
 });
 route('DELETE', '/api/backups/:name', (req, res, p) => { localOnly(req, '刪除備份'); backup.deleteBackup(p.name); send(res, 200, backup.backupStatus()); });
 route('GET', '/api/backups/:name/download', (req, res, p) => sendExport(res, EXPORTS.backup({ id: p.name })));
+/**
+ * 還原備份、匯入全部資料：非同步進行（資料多的時候，讀檔、壓縮還原前的備份、寫暫存檔要好一陣子，伺服器不會整個停住）。
+ * 這段期間擋下其他會改資料的請求（見下方的伺服器），不然寫進去的東西會被換掉、或寫進換到一半的資料夾。
+ * 開始前先停下進行中的生成與整理記憶，避免把舊資料寫回去
+ */
+let restoring = false;
+async function withRestoreLock(run) {
+  if (restoring) throw Object.assign(new Error('正在還原資料，請等它完成'), { status: 409 });
+  restoring = true;
+  try {
+    stopJobs(() => true);
+    await stopMemoryJobs();
+    return await run();
+  } finally { restoring = false; }
+}
+/** 還原期間還可以用的寫入：視窗回報（不是玩家資料） */
+const RESTORE_ALLOWED = new Set(['/api/heartbeat', '/api/window']);
 route('POST', '/api/backups/:name/restore', async (req, res, p) => {
   localOnly(req, '還原備份');
-  const bundle =backup.readBackup(p.name); // 先確認備份讀得到，再停下進行中的工作
-  stopJobs(() => true); // 進行中的生成、整理記憶先停下來，避免把舊資料寫回去
-  await stopMemoryJobs();
-  send(res, 200, backup.restore(bundle));
+  const bundle = backup.readBackup(p.name); // 先確認備份讀得到，再停下進行中的工作
+  send(res, 200, await withRestoreLock(() => backup.restoreAsync(bundle)));
 });
 route('GET', '/api/export', (req, res) => sendExport(res, EXPORTS.all()));
 // 匯出全部資料、下載備份之前：估算檔案會不會大到匯不回來（kind=all，或 kind=backup&id=備份名稱）
@@ -1588,11 +1650,13 @@ route('POST', '/api/import', async (req, res) => {
   // 上限 600 MB：解壓縮後超過約 5 億字元就解析不了（lib/backup.js 的 IMPORT_MAX_CHARS），
   // 圖片的 base64 壓縮後大約剩四分之三，再大的檔案一定匯不進來，就不必整個讀進記憶體
   localOnly(req, '匯入全部資料（會取代目前所有資料）'); // 先檢查：不讀別台裝置送來的大檔案
-  const buf = await readBody(req, 600 * 1024 * 1024);
-  stopJobs(() => true);
-  await stopMemoryJobs();
+  if (restoring) throw Object.assign(new Error('正在還原資料，請等它完成'), { status: 409 });
+  let buf = await readBigBody(req, res, 600 * 1024 * 1024);
+  // 先解開，原本的壓縮檔就放掉（可能好幾百 MB，不用在還原期間一直留在記憶體裡）
+  const bundle = backup.decodeBundle(buf);
+  buf = null;
   // 匯入的可能是別人的檔案：連線設定沿用目前的（不然你的金鑰會被送到檔案裡設定的 API 位址）
-  send(res, 200, backup.restore(buf, { keepConnection: true }));
+  send(res, 200, await withRestoreLock(() => backup.restoreAsync(bundle, { keepConnection: true })));
 });
 
 // 內附的 Node.js（runtime/node.exe，約 95 MB）：電腦上有安裝 Node.js 時用不到，可以在設定頁刪掉省空間；
@@ -1704,7 +1768,7 @@ route('POST', '/api/characters/import', async (req, res) => {
   // .charx 會帶著圖片，比一般角色卡大：檔名是 .charx 時上限放寬
   let fname = '';
   try { fname = decodeURIComponent(String(req.headers['x-filename'] || '')); } catch { /* 檔名不重要 */ }
-  const buf = await readBody(req, /\.charx$/i.test(fname) ? 200 * 1024 * 1024 : MAX_BODY);
+  const buf = /\.charx$/i.test(fname) ? await readBigBody(req, res, 200 * 1024 * 1024) : await readBody(req, MAX_BODY);
   let card, cover = null, files = null;
   const isZip = buf.length > 4 && buf.readUInt32LE(0) === 0x04034b50;
   if (png.isPng(buf)) { card = png.extractCard(buf); cover = buf; }
@@ -1793,6 +1857,9 @@ function updateDefaultExpr(id, from, to) {
   if (to) ext[EXPR_KEY] = { default: to }; else delete ext[EXPR_KEY];
   store.saveCharacter(id, { ...ch.data, extensions: ext });
 }
+/** 刪掉、被取代的表情圖先放進垃圾桶（保留天數內可以在「設定 → 資料 → 垃圾桶」還原） */
+const exprDiscard = id => (file, { keep = false, replaced = false } = {}) => store.trashImage(file,
+  { target: 'char', id, sub: `${expr.DIR}/${path.basename(file)}`, label: `表情「${path.parse(file).name}」${replaced ? '（被取代前）' : ''}` }, { keep });
 // card_ver：改名、刪除表情時預設表情可能跟著改到卡片，編輯頁要用新的版本，存檔時才不會誤判成被別處改過
 const exprList = id => ({ expressions: store.expressionInfo(id), default: defaultExprOf(store.getCharacter(id).data), card_ver: store.fileVer('char', id) });
 route('GET', '/api/characters/:id/expressions', (req, res, p) => send(res, 200, exprList(p.id)));
@@ -1805,15 +1872,15 @@ route('GET', '/api/characters/:id/expression', (req, res, p, q) => {
 route('POST', '/api/characters/:id/expressions', async (req, res, p, q) => {
   const dir = charDirOf(p.id);
   const buf = await readBody(req, expr.MAX_SIZE + 1024);
-  const r = expr.save(dir, q.get('name') || '', buf, { replace: q.get('replace') === '1' });
+  const r = expr.save(dir, q.get('name') || '', buf, { replace: q.get('replace') === '1', discard: exprDiscard(p.id) });
   send(res, 200, { saved: r.name, ...exprList(p.id) });
 });
 // 匯入表情包（ZIP）：on_conflict＝ask（有同名時什麼都不寫，回傳 conflicts）／replace／skip
 route('POST', '/api/characters/:id/expressions/zip', async (req, res, p, q) => {
   const dir = charDirOf(p.id);
-  const buf = await readBody(req, 150 * 1024 * 1024);
+  const buf = await readBigBody(req, res, 150 * 1024 * 1024);
   const mode = ['replace', 'skip'].includes(q.get('on_conflict')) ? q.get('on_conflict') : 'ask';
-  send(res, 200, { ...expr.importZip(dir, buf, { onConflict: mode }), ...exprList(p.id) });
+  send(res, 200, { ...expr.importZip(dir, buf, { onConflict: mode, discard: exprDiscard(p.id) }), ...exprList(p.id) });
 });
 route('PUT', '/api/characters/:id/expressions/rename', async (req, res, p) => {
   const { from, to } = await readJsonBody(req);
@@ -1847,7 +1914,7 @@ route('PUT', '/api/characters/:id/expressions/rename', async (req, res, p) => {
 });
 route('DELETE', '/api/characters/:id/expressions', (req, res, p, q) => {
   const name = q.get('name') || '';
-  expr.remove(charDirOf(p.id), name);
+  expr.remove(charDirOf(p.id), name, { discard: exprDiscard(p.id) });
   updateDefaultExpr(p.id, name, null);
   send(res, 200, exprList(p.id));
 });
@@ -2057,7 +2124,12 @@ route('POST', '/api/characters/:id/chats', async (req, res, p) => {
  * 訊息的版本（訊息內容的雜湊）：前端整份送回訊息時帶上它讀到的版本，和伺服器上的不一樣就拒絕，
  * 避免同一段對話開在兩個視窗時，舊畫面把另一個視窗剛產生的訊息蓋掉。只看訊息：改名、記憶整理不影響
  */
-const msgVer = c => crypto.createHash('sha1').update(JSON.stringify(c.messages || [])).digest('hex').slice(0, 16);
+// 一則一則餵給雜湊（結果和整份 JSON.stringify(messages) 一樣）：長對話不用另外組一個和對話檔一樣大的字串
+const msgVer = c => {
+  const h = crypto.createHash('sha1').update('[');
+  (c.messages || []).forEach((m, i) => { if (i) h.update(','); h.update(JSON.stringify(m) ?? 'null'); });
+  return h.update(']').digest('hex').slice(0, 16);
+};
 const withVer = c => (c && Array.isArray(c.messages) ? { ...c, msg_ver: msgVer(c) } : c);
 route('GET', '/api/characters/:id/chats/:chat', (req, res, p) => {
   let chat = store.getChat(p.id, p.chat);
@@ -2116,7 +2188,8 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   if (body.snapshot === 'clear' && chat.messages.length) store.snapshotChatToTrash(p.id, chat);
   else if (body.snapshot === 'delete' && Array.isArray(body.messages) && body.messages.length < chat.messages.length) store.snapshotChatToTrash(p.id, chat, '（刪除訊息前）');
   const oldUpto = chat.memory_upto || 0;
-  if (Array.isArray(body.messages)) { for (const m of body.messages) delete m.gen_pending; chat.messages = body.messages; } // 標記只由生成流程管理
+  // gen_pending 標記只由生成流程管理；版本欄位格式不對的整理掉（見 store.fixMessage）
+  if (Array.isArray(body.messages)) { for (const m of body.messages) delete m.gen_pending; chat.messages = body.messages.map(store.fixMessage); }
   // 清空聊天：「訊息已刪除」的框一起清掉；其他整份換掉訊息的情況，框的位置不能超過訊息數
   if (body.snapshot === 'clear') {
     delete chat.deleted; delete chat.memory_stale; delete chat.memory_error;
@@ -2239,7 +2312,7 @@ route('PUT', '/api/characters/:id/chats/:chat/messages/:index', async (req, res,
   const memory_stale = chat.messages[i].content !== body.message.content && i < (chat.memory_upto || 0) && !!chat.memory?.trim();
   if (memory_stale) chat.memory_stale = true;
   delete body.message.gen_pending; // 標記只由生成流程管理
-  chat.messages[i] = body.message;
+  chat.messages[i] = store.fixMessage(body.message); // 版本欄位格式不對的整理掉（例如 swipes 不是清單）
   if (body.message.npc && !(chat.npcs || []).includes(cleanNpc(body.message.npc))) chat.npcs = [...(chat.npcs || []), cleanNpc(body.message.npc)].filter(Boolean).slice(0, 30);
   store.saveChat(p.id, chat);
   const s = resolveOwner(p.id).settings;
@@ -2285,7 +2358,17 @@ route('POST', '/api/characters/:id/chats/:chat/messages/:index/delete', async (r
   const saved = store.saveChat(p.id, chat);
   // 刪掉的訊息已經整理進記憶：記憶的文字不會自己改掉，背景從頭重新整理
   const re = mem > 0 && chat.memory?.trim() ? autoResummarize(p.id, p.chat, saved) : false;
-  send(res, 200, { chat: withVer(re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved), in_memory: mem > 0 && !!chat.memory?.trim(),
+  let out = re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved;
+  if (re === 'cleared') {
+    // 這次刪除把記憶清空了（原本的留成上一版）：框記下來，還原時把那一版換回來（見 restoreClearedMemory）。
+    // 上一版記的進度已經是刪除後往前移過的，所以另外記下刪除前「刪掉的訊息裡有幾則整理過／壓縮過」（清空時框上的 mem、cut 會被歸零）
+    const box = (out.deleted || []).find(x => x.id === d.id);
+    if (box && out.memory_prev) {
+      box.mem_cleared = { time: out.memory_prev.time || 0, mem, cut };
+      out = store.saveChat(p.id, out, { touch: false });
+    }
+  }
+  send(res, 200, { chat: withVer(out), in_memory: mem > 0 && !!chat.memory?.trim(),
     memory_updating: re === true, memory_cleared: re === 'cleared', memory_ask: re === 'ask' });
 });
 /**
@@ -2314,13 +2397,15 @@ route('POST', '/api/characters/:id/chats/:chat/deleted/:did/restore', async (req
   const at = Math.min(d.i, chat.messages.length);
   chat.messages.splice(at, 0, ...msgs);
   const gap = shiftOnInsert(chat, at, msgs.length, d);
+  // 這筆刪除當初清空了記憶：記憶跟著訊息一起換回來（不用重新整理）
+  const memory_restored = restoreClearedMemory(chat, d, at);
   if (!chat.deleted.length) delete chat.deleted;
   if (String(p.id).startsWith('world-')) restorePresent(chat, false);
   const saved = store.saveChat(p.id, chat);
   // 放回的訊息不在記憶裡（刪除後記憶重新整理過）、或拿掉了整理過的新訊息：背景重新整理記憶
-  const re = gap || dropMem ? autoResummarize(p.id, p.chat, saved) : false;
+  const re = !memory_restored && (gap || dropMem) ? autoResummarize(p.id, p.chat, saved) : false;
   send(res, 200, { chat: withVer(re === 'cleared' || re === 'ask' ? store.getChat(p.id, p.chat) : saved), branch, gap: gap && re !== true && re !== 'ask',
-    memory_updating: re === true, memory_ask: re === 'ask' });
+    memory_updating: re === true, memory_ask: re === 'ask', memory_restored });
 });
 // 關掉「訊息已刪除」的框（刪掉的訊息就不留了）。不算對話有變動：對話清單的順序不變
 route('DELETE', '/api/characters/:id/chats/:chat/deleted/:did', (req, res, p) => {
@@ -2346,7 +2431,7 @@ route('PUT', '/api/characters/:id/chats/:chat/status', async (req, res, p) => {
   const chat = store.getChat(p.id, p.chat);
   if (typeof body.base_ver === 'string' && body.base_ver !== msgVer(chat))
     throw Object.assign(new Error('這段對話在其他視窗有新的變動，為了不覆蓋掉它，這次的修改沒有存檔。已重新讀取最新內容，請再操作一次'), { status: 409, code: 'stale' });
-  const vals = cleanManualEdit(owner.status, body);
+  const vals = cleanManualEdit(owner.kind === 'world' ? memberDef(owner.status, member) : owner.status, body);
   if (owner.kind === 'world') applyWorldManualStatus(chat.messages, owner.status, member, vals);
   else applyManualStatus(chat.messages, owner.status, vals);
   send(res, 200, withVer(store.saveChat(p.id, chat)));
@@ -2618,6 +2703,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 403, { error: '拒絕來自其他網站的請求' });
     }
     if (lanAuth && await lanAuth.handle(req, res, pathname, isLoopback(req))) return;
+    if (restoring && pathname.startsWith('/api/') && req.method !== 'GET' && !RESTORE_ALLOWED.has(pathname))
+      return send(res, 503, { error: '正在還原資料，請等它完成再操作（完成後頁面會重新載入）' });
     if (pathname.startsWith('/api/')) {
       for (const r of routes) {
         if (r.method !== req.method) continue;

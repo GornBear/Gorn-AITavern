@@ -368,7 +368,7 @@ async function openSettings() {
     h('div', { class: 'row' },
       h('label', {}, h('span', {}, '每次啟動時自動備份'), f.backup_keep = optSel(s.backup_keep ?? 7,
         [[0, '關閉'], [3, '保留最近 3 份'], [5, '保留最近 5 份'], [7, '保留最近 7 份（建議）'], [10, '保留最近 10 份'], [20, '保留最近 20 份']]))),
-    h('p', { class: 'muted small-note' }, '除了最近幾份，也會替最近幾天各留一份（例如保留 7 份＝最近 7 次＋最近 7 天每天最後一份），一天重開好幾次也能回到前幾天的狀態。按「立即備份」的手動備份、還原或匯入前自動留的備份不會被輪替刪掉，不需要時在清單裡自己刪。'),
+    h('p', { class: 'muted small-note' }, '除了最近幾份，也會替最近幾天各留一份（例如保留 7 份＝最近 7 次＋最近 7 天每天最後一份），一天重開好幾次也能回到前幾天的狀態。按「立即備份」的手動備份不會被輪替刪掉，不需要時在清單裡自己刪；還原或匯入前自動留的備份只保留最近 5 份。'),
     bkInfo,
     h('div', { class: 'prof-row' },
       h('button', { type: 'button', onclick: async () => { try { await api('POST', '/api/backups'); toast('已備份'); renderBackups(); } catch (e) { fail(e); } } }, ic('save', '立即備份')),
@@ -443,12 +443,12 @@ async function openSettings() {
       markModelDirty(); // 看得出畫面上的已經不是設定檔存的內容
       toast('已填入預設值：按「儲存設定」才會保存，按「還原」可以取消', false, 6000);
     }));
-  // 垃圾桶：刪除的角色、大世界、世界書與對話，保留天數內可以還原
-  const KIND_LABEL = { char: '角色', bigworld: '大世界', worlds: '世界書', chats: '對話' };
+  // 垃圾桶：刪除的角色、大世界、世界書、對話與圖片，保留天數內可以還原
+  const KIND_LABEL = { char: '角色', bigworld: '大世界', worlds: '世界書', chats: '對話', images: '圖片' };
   const trashInfo = h('p', { class: 'muted small-note' });
   const trashList = h('div', { class: 'list backup-list' });
   const emptyBtn = h('button', { type: 'button', class: 'danger', onclick: async () => {
-    if (!await askConfirm('清空垃圾桶？\n裡面所有的角色、大世界、世界書與對話都會永久刪除，無法復原。')) return;
+    if (!await askConfirm('清空垃圾桶？\n裡面所有的角色、大世界、世界書、對話與圖片都會永久刪除，無法復原。')) return;
     try { const r = await api('DELETE', '/api/trash'); toast(`已永久刪除 ${r.removed} 項`); renderTrash(r); } catch (e) { fail(e); }
   } }, ic('trash-2', '清空垃圾桶'));
   function renderTrash(st) {
@@ -460,7 +460,7 @@ async function openSettings() {
     for (const it of st.items) {
       const left = Math.max(0, Math.ceil((it.expires - Date.now()) / 86400000));
       const detail = it.kind === 'chats' ? `${it.owner_name ? `屬於「${it.owner_name}」・` : ''}${it.messages} 則訊息`
-        : it.kind === 'worlds' ? '' : `${it.chats} 段對話`;
+        : it.kind === 'worlds' ? '' : it.kind === 'images' ? (it.owner_name ? `屬於「${it.owner_name}」` : '') : `${it.chats} 段對話`;
       trashList.append(h('div', { class: 'item' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, `${KIND_LABEL[it.kind] || it.kind}：${it.title}`),
@@ -486,7 +486,7 @@ async function openSettings() {
     trashInfo,
     trashList,
     h('div', { class: 'prof-row' }, emptyBtn),
-    h('p', { class: 'muted small-note' }, '刪除的角色（連同對話）、大世界、世界書與單一對話會先放進垃圾桶（userdata/trash），超過保留天數後自動清除。改了保留天數要按「儲存設定」，縮短時超過天數的項目會馬上清掉。還原對話前，它原本所屬的角色或大世界要還在。'));
+    h('p', { class: 'muted small-note' }, '刪除的角色（連同對話）、大世界、世界書、單一對話，以及刪掉或被取代的圖片（表情圖、頭像、封面、背景）會先放進垃圾桶（userdata/trash），超過保留天數後自動清除。改了保留天數要按「儲存設定」，縮短時超過天數的項目會馬上清掉。還原對話前，它原本所屬的角色或大世界要還在。'));
   // 內附的 Node.js（runtime/node.exe）：電腦上有安裝 Node.js 時用不到，可以刪掉省空間；打包時會改從安裝的版本複製
   const rtInfo = h('p', { class: 'muted small-note' }, '讀取中…');
   const rtBtns = h('div', { class: 'prof-row' });

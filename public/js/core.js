@@ -342,7 +342,7 @@ function openModal(title, body, buttons = [], { wide, fixed, dirty, back, esc, b
   const mb = $('#modalBody'); mb.innerHTML = ''; mb.append(body); mb.scrollTop = 0;
   const mf = $('#modalFoot'); mf.innerHTML = '';
   for (const b of buttons) mf.append(b);
-  // wide：true＝1100px（預覽、提示詞檢視）；'xl'＝1600px 且高度拉長（角色／世界編輯、對話設定）
+  // wide：true＝1100px（預覽、提示詞檢視、對話設定）；'xl'＝1600px 且高度拉長（角色／世界編輯、世界書編輯、記憶）
   $('.modal-box').style.width = wide === 'xl' ? 'min(1600px, 100%)' : wide ? 'min(1100px, 100%)' : '';
   $('.modal-box').classList.toggle('xl', wide === 'xl');
   $('#modal').hidden = false;
@@ -410,6 +410,215 @@ function tabsUI(tabs, start = 0, onShow) {
   };
   show(start);
   return { bar, panes, show };
+}
+// ===================== 左側清單＋右側編輯（世界書條目、記憶庫、預設狀態共用） =====================
+/**
+ * 左邊：搜尋欄（有 search 時）→ 可以捲動的清單（名稱、小標籤、× 刪除；按住拖曳可以換順序）→ 固定在最下方的「新增」按鈕。
+ * 右邊：選中那一項的編輯區，自己捲動（先留好捲軸的位置，欄位寬度不會因為有沒有捲軸而變）；
+ *       上方左邊放 editor 回傳的 head（例如名稱欄位），右邊是複製（有 copy 時）、上移、下移、刪除。
+ * o：
+ *   list()            目前的陣列（直接修改；可以每次回傳不同的陣列）
+ *   titleOf(e)        清單上的名稱；badgesOf(e)：名稱下面的小標籤（選用）；isOff(e)：清單上顯示成停用（變淡）
+ *   search            搜尋欄的提示文字（沒有＝不顯示搜尋欄）；matches(e, q)：q 是轉成小寫的搜尋字
+ *   itemName          按鈕說明裡的稱呼（條目、分類…）；addLabel：新增按鈕的文字
+ *   create()          新的項目（加在最後面）；canAdd()：false 時新增按鈕停用，addLimit 是停用時的說明
+ *   confirmDelete(e)  刪除前確認（回傳 true 才刪；沒有就直接刪）
+ *   copy(e)           有的話顯示「複製」按鈕：回傳複製出來的項目（插在原本那個的後面）
+ *   editor(e)         回傳 { head, body, dispose }：右邊的內容（dispose 在換成別的項目時呼叫）
+ *   empty             沒有項目時右邊顯示的文字
+ *   onChange()        新增、刪除、換順序之後呼叫
+ *   fill              true：放在視窗（.modal-body）裡時，高度填滿視窗剩下的空間（左右兩邊各自捲動）
+ * 回傳 { el, select(i), render(), paintItem(e), selected() }
+ */
+function sideListEditor(o) {
+  const { list, titleOf, badgesOf = () => [], isOff = () => false, matches = () => true, itemName = '條目' } = o;
+  let sel = 0, query = '', dispose = null, dragE = null;
+  const nodes = new Map(); // 項目 → 清單上的那一列
+  const search = o.search ? h('input', { type: 'search', class: 'wi-search se-search', placeholder: o.search }) : null;
+  const items = h('div', { class: 'se-list', role: 'listbox', 'aria-label': `${itemName}清單` });
+  const addBtn = h('button', { type: 'button', class: 'se-add', onclick: () => add() }, ic('plus', o.addLabel || `新增${itemName}`));
+  const pane = h('div', { class: 'se-pane' });
+  const el = h('div', { class: 'side-ed' }, h('div', { class: 'se-side' }, search, items, h('div', { class: 'se-foot' }, addBtn)), pane);
+  const visible = e => !query || matches(e, query);
+
+  const paintItem = e => {
+    const c = nodes.get(e); if (!c) return;
+    const b = badgesOf(e) || [];
+    c.replaceChildren(h('span', { class: 't' }, titleOf(e)), b.length ? h('span', { class: 'b' }, ...b) : null,
+      h('button', { type: 'button', class: 'se-x', tabindex: '-1', title: `刪除這個${itemName}`, 'aria-label': `刪除這個${itemName}`,
+        onclick: ev => { ev.stopPropagation(); remove(list().indexOf(e)); } }, '×'));
+    c.title = titleOf(e); c.classList.toggle('off', !!isOff(e));
+  };
+  /** 捲動左邊的清單，讓選中的那一列看得到（只捲清單，不會捲動整個視窗） */
+  const keepInView = () => {
+    const c = nodes.get(list()[sel]); if (!c) return;
+    if (c.offsetTop < items.scrollTop) items.scrollTop = c.offsetTop - 4;
+    else if (c.offsetTop + c.offsetHeight > items.scrollTop + items.clientHeight) items.scrollTop = c.offsetTop + c.offsetHeight - items.clientHeight + 4;
+  };
+  const clearMarks = () => items.querySelectorAll('.drop-before, .drop-after').forEach(x => x.classList.remove('drop-before', 'drop-after'));
+  function renderList() {
+    const keep = items.scrollTop;
+    nodes.clear();
+    const rows = [];
+    list().forEach((e, i) => {
+      if (!visible(e)) return;
+      // 列裡有刪除鈕（按鈕不能包按鈕），所以列本身是可以用鍵盤操作的 div
+      // 按住拖曳可以換順序；鍵盤：↑↓ 換到上一個、下一個，Alt＋↑↓ 移動選中的項目
+      const c = h('div', { class: 'se-item' + (i === sel ? ' on' : ''), role: 'option', tabindex: '0', 'aria-selected': String(i === sel), draggable: 'true',
+        onclick: () => { if (i !== sel) select(i); },
+        onkeydown: ev => {
+          if (ev.target !== c) return;
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select(i); }
+          else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            const dir = ev.key === 'ArrowUp' ? -1 : 1;
+            if (ev.altKey) { if (i !== sel) select(i, false); shift(dir); nodes.get(list()[sel])?.focus(); return; }
+            const n = neighbor(i, dir); if (n) nodes.get(n)?.focus();
+          }
+        } });
+      // ---- 拖曳換順序：拖到別的項目上，滑鼠在它的上半部＝放到它前面，下半部＝放到它後面 ----
+      c.addEventListener('dragstart', ev => {
+        dragE = e;
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', titleOf(e)); // Firefox 要有資料才能拖
+        c.classList.add('dragging');
+      });
+      c.addEventListener('dragend', () => { dragE = null; c.classList.remove('dragging'); clearMarks(); });
+      c.addEventListener('dragover', ev => {
+        if (!dragE || dragE === e) return;
+        ev.preventDefault(); ev.dataTransfer.dropEffect = 'move';
+        const r = c.getBoundingClientRect(), after = ev.clientY > r.top + r.height / 2;
+        if (!c.classList.contains(after ? 'drop-after' : 'drop-before')) { clearMarks(); c.classList.add(after ? 'drop-after' : 'drop-before'); }
+      });
+      c.addEventListener('dragleave', ev => { if (!c.contains(ev.relatedTarget)) c.classList.remove('drop-before', 'drop-after'); });
+      c.addEventListener('drop', ev => {
+        if (!dragE || dragE === e) return;
+        ev.preventDefault();
+        const after = c.classList.contains('drop-after');
+        clearMarks();
+        moveTo(dragE, e, after);
+      });
+      nodes.set(e, c); paintItem(e); rows.push(c);
+    });
+    if (query && !nodes.size) rows.push(h('p', { class: 'muted se-none' }, `沒有符合的${itemName}`));
+    items.replaceChildren(...rows);
+    items.scrollTop = keep; // 重畫後維持原本的捲動位置
+    const can = !o.canAdd || o.canAdd();
+    addBtn.disabled = !can; addBtn.title = can ? '' : (o.addLimit || '');
+    paintMove();
+  }
+  // 拖到清單上下兩端時自動捲動（拖到看不到的位置）
+  items.addEventListener('dragover', ev => {
+    if (!dragE) return;
+    const r = items.getBoundingClientRect();
+    if (ev.clientY < r.top + 36) items.scrollTop -= 12;
+    else if (ev.clientY > r.bottom - 36) items.scrollTop += 12;
+  });
+
+  // ---- 換順序：拖曳，或用右上角的上移、下移（搜尋時是和旁邊「看得到的」項目交換位置） ----
+  /** 把 e 移到 target 的前面（after＝後面），選中移動的那一個 */
+  function moveTo(e, target, after = false) {
+    if (e === target) return;
+    const a = list(), cur = a[sel];
+    a.splice(a.indexOf(e), 1);
+    a.splice(a.indexOf(target) + (after ? 1 : 0), 0, e);
+    // 拖的是正在編輯的那一個：編輯區不重畫（輸入到一半的內容和捲動位置都保留）；拖別的就改成選它
+    if (e === cur) { sel = a.indexOf(e); renderList(); keepInView(); } else select(a.indexOf(e));
+    o.onChange?.();
+  }
+  const neighbor = (from, dir) => {
+    const a = list();
+    for (let j = from + dir; j >= 0 && j < a.length; j += dir) if (visible(a[j])) return a[j];
+    return null;
+  };
+  function shift(dir) {
+    const e = list()[sel], n = e && visible(e) ? neighbor(sel, dir) : null;
+    if (!n) return false;
+    const a = list();
+    a.splice(sel, 1);
+    a.splice(a.indexOf(n) + (dir > 0 ? 1 : 0), 0, e);
+    sel = a.indexOf(e);
+    renderList(); keepInView(); // 編輯區還是同一個項目：不重畫，輸入到一半的內容和捲動位置都保留
+    o.onChange?.();
+    return true;
+  }
+  const btn = (name, title, onclick) => h('button', { type: 'button', class: 'icon', title, 'aria-label': title, onclick }, icon(name));
+  const upBtn = btn('chevron-up', `上移（也可以直接拖曳左邊的${itemName}，或在清單上按 Alt＋↑）`, () => shift(-1));
+  const downBtn = btn('chevron-down', `下移（也可以直接拖曳左邊的${itemName}，或在清單上按 Alt＋↓）`, () => shift(1));
+  const copyBtn = o.copy ? btn('copy', `複製這個${itemName}（放在它的下面）`, () => {
+    const e = list()[sel]; if (!e) return;
+    if (o.canAdd && !o.canAdd()) return toast(o.addLimit || '', true);
+    list().splice(sel + 1, 0, o.copy(e));
+    select(sel + 1); o.onChange?.();
+  }) : null;
+  const delBtn = btn('trash-2', `刪除這個${itemName}`, () => remove(sel));
+  function paintMove() {
+    const e = list()[sel], ok = !!e && visible(e);
+    upBtn.disabled = !ok || !neighbor(sel, -1);
+    downBtn.disabled = !ok || !neighbor(sel, 1);
+    if (copyBtn) copyBtn.disabled = !!o.canAdd && !o.canAdd();
+  }
+  function renderPane() {
+    dispose?.(); dispose = null;
+    const e = list()[sel];
+    if (!e) { pane.replaceChildren(h('p', { class: 'muted se-empty' }, o.empty || '')); return; }
+    const r = o.editor(e);
+    dispose = r.dispose || null;
+    pane.replaceChildren(
+      h('div', { class: 'se-head' }, h('div', { class: 'se-head-main' }, r.head), h('div', { class: 'sf-btns se-btns' }, copyBtn, upBtn, downBtn, delBtn)),
+      ...[r.body].flat());
+    pane.scrollTop = 0;
+  }
+  function select(i, scroll = true) {
+    sel = Math.max(0, Math.min(i, list().length - 1));
+    renderList(); renderPane();
+    if (scroll) keepInView();
+  }
+  function add() {
+    if (o.canAdd && !o.canAdd()) return toast(o.addLimit || '', true);
+    list().push(o.create());
+    query = ''; if (search) search.value = '';
+    select(list().length - 1);
+    const f = pane.querySelector('input:not([type=checkbox]), textarea');
+    f?.focus(); f?.select?.();
+    o.onChange?.();
+  }
+  async function remove(i) {
+    const e = list()[i]; if (!e) return;
+    if (o.confirmDelete && !await o.confirmDelete(e)) return;
+    const a = list(), at = a.indexOf(e); // 確認的期間清單可能換過
+    if (at < 0) return;
+    a.splice(at, 1);
+    select(at < sel ? sel - 1 : sel, false);
+    o.onChange?.();
+  }
+  search?.addEventListener('input', () => { query = search.value.trim().toLowerCase(); renderList(); keepInView(); });
+
+  // ---- 高度填滿視窗剩下的空間：視窗大小、上方的內容（例如展開說明）改變時重新計算；最少 420px，不夠時整個視窗捲動 ----
+  if (o.fill) {
+    let body = null, bodyRO = null, seen = false;
+    const fit = () => {
+      if (!el.isConnected) { if (seen) { ro.disconnect(); bodyRO?.disconnect(); } return; }
+      seen = true;
+      if (!body) {
+        body = el.closest('.modal-body'); if (!body) return;
+        bodyRO = new ResizeObserver(fit); bodyRO.observe(body);
+        if (body.firstElementChild) bodyRO.observe(body.firstElementChild);
+      }
+      if (!el.offsetParent) return; // 所在的分頁沒有顯示
+      const br = body.getBoundingClientRect(), top = el.getBoundingClientRect().top - br.top + body.scrollTop;
+      const wrap = body.firstElementChild, cs = getComputedStyle(body);
+      // 清單下面還有的東西（外框的內距、token 數…）也要留位置
+      const below = wrap ? Math.max(0, wrap.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) : 0;
+      const want = Math.max(420, Math.floor(body.clientHeight - top - below - (parseFloat(cs.paddingBottom) || 0)));
+      if (Math.abs((parseFloat(el.style.height) || 0) - want) > 1) el.style.height = want + 'px';
+    };
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+  }
+
+  select(0, false);
+  return { el, select, render: () => select(sel, false), paintItem, selected: () => sel };
 }
 /** 表單欄位產生器：rows 有值時是多行（附 token 估計）；輸入框存到 f[key]，初始值取自 d[key] */
 const fieldMaker = (f, d) => (key, label, rows, hint) => {
@@ -991,8 +1200,10 @@ function updateHighlights(u) {
   const more = h('p', { class: 'muted small-note' }, '詳細內容請看 ',
     h('a', { href: u.url, onclick: e => { e.preventDefault(); openLink(u.url); } }, '完整更新說明'), '（GitHub Releases）。');
   if (!u.highlights?.length) return h('div', { class: 'update-notes' }, more);
-  return h('div', { class: 'update-notes' }, h('div', { class: 'update-notes-title' }, '更新內容：'),
-    h('ul', { class: 'update-highlights' }, u.highlights.map(t => h('li', {}, t))), more);
+  // 更新內容放在一個有外框的區塊裡，和上下的說明文字分開
+  return h('div', { class: 'update-notes' },
+    h('div', { class: 'update-box' }, h('div', { class: 'update-notes-title' }, '更新內容：'),
+      h('ul', { class: 'update-highlights' }, u.highlights.map(t => h('li', {}, t)))), more);
 }
 function openUpdatePopup(u) {
   const close = () => {

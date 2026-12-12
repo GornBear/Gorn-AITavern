@@ -18,69 +18,22 @@ function entriesEditor(book) {
   let paintCurTok = () => {};
   const refreshTok = () => paintCurTok();
 
-  // 上方：搜尋欄＋一行可橫向捲動的條目標籤（名稱／啟用・常駐・插入位置）；下方只顯示選中的那一個條目
-  let sel = 0, query = '';
-  const titleOf = wiTitle, badgesOf = wiBadges;
-  const search = h('input', { type: 'search', class: 'wi-search', placeholder: '搜尋條目（名稱、關鍵字、內容）' });
-  const strip = h('div', { class: 'wi-strip', role: 'tablist' });
-  const editorBox = h('div', { class: 'wi-editor' });
-  const chips = new Map(); // 條目 → 標籤按鈕
-  const paintChip = e => {
-    const c = chips.get(e); if (!c) return;
-    c.replaceChildren(h('span', { class: 't' }, titleOf(e)), h('span', { class: 'b' }, ...badgesOf(e)),
-      h('button', { type: 'button', class: 'wi-x', title: '刪除這個條目', 'aria-label': '刪除這個條目',
-        onclick: ev => { ev.stopPropagation(); deleteEntry(book.entries.indexOf(e)); } }, '×'));
-    c.title = titleOf(e); c.classList.toggle('off', !e.enabled);
-  };
-  const matches = e => !query || [e.comment, ...(e.keys || []), ...(e.secondary_keys || []), e.content].some(s => String(s || '').toLowerCase().includes(query));
-  const renderStrip = () => {
-    strip.innerHTML = ''; chips.clear();
-    book.entries.forEach((e, i) => {
-      if (!matches(e)) return;
-      // 標籤裡有刪除鈕（按鈕不能包按鈕），所以標籤本身是可以用鍵盤操作的 div
-      const c = h('div', { class: 'wi-chip' + (i === sel ? ' on' : '') + (e.enabled ? '' : ' off'), role: 'tab', tabindex: '0', 'aria-selected': String(i === sel),
-        onclick: () => { if (i !== sel) select(i); }, onkeydown: ev => { if (ev.target === c && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); select(i); } } });
-      chips.set(e, c); paintChip(e); strip.append(c);
-    });
-    if (query && !chips.size) strip.append(h('span', { class: 'muted wi-none' }, '沒有符合的條目'));
-    strip.append(h('button', { type: 'button', class: 'wi-chip wi-add', onclick: addEntry }, ic('plus', '新增條目')));
-  };
-  const select = (i, scroll = true) => {
-    const keep = strip.scrollLeft;
-    sel = i; renderStrip(); renderEditor();
-    strip.scrollLeft = keep; // 重畫後維持原本的捲動位置
-    const c = chips.get(book.entries[sel]);
-    if (scroll && c && (c.offsetLeft - strip.offsetLeft < strip.scrollLeft || c.offsetLeft - strip.offsetLeft + c.offsetWidth > strip.scrollLeft + strip.clientWidth - 110)) scrollToSel();
-  };
-  let entryRO = null; // 目前條目切換鈕的 ResizeObserver
-  const renderEditor = () => {
-    paintCurTok = () => {};
-    entryRO?.disconnect(); entryRO = null;
-    const e = book.entries[sel];
-    editorBox.replaceChildren(e ? entryEl(e, sel) : h('p', { class: 'muted' }, '沒有條目。按上方的「＋ 新增條目」開始。'));
-  };
-  function addEntry() {
-    book.entries.push({ id: Date.now(), comment: '', keys: [], secondary_keys: [], content: '', enabled: true, constant: false, selective: false, case_sensitive: false, insertion_order: 100, position: 'before_char', depth: 4, exclude_recursion: false, prevent_recursion: false });
-    query = ''; search.value = '';
-    select(book.entries.length - 1);
-    editorBox.querySelector('input')?.focus();
-  }
-  async function deleteEntry(i) {
-    const e = book.entries[i]; if (!e) return;
-    if (!await askConfirm(`刪除條目「${titleOf(e)}」？`)) return;
-    book.entries.splice(i, 1);
-    select(i < sel ? sel - 1 : Math.max(0, Math.min(sel, book.entries.length - 1)), false);
-  }
-  const scrollToSel = () => { const c = chips.get(book.entries[sel]); if (c) strip.scrollLeft = c.offsetLeft - strip.offsetLeft - 40; };
-  search.addEventListener('input', () => { query = search.value.trim().toLowerCase(); renderStrip(); scrollToSel(); });
-  // 滑鼠滾輪在清單上：改成左右捲動
-  strip.addEventListener('wheel', ev => {
-    if (strip.scrollWidth <= strip.clientWidth || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
-    strip.scrollLeft += ev.deltaY; ev.preventDefault();
-  }, { passive: false });
+  // 左邊：搜尋欄＋條目清單（名稱／啟用・常駐・插入位置；可以拖曳換順序）＋固定在最下方的「新增條目」；右邊編輯選中的條目
+  const se = sideListEditor({
+    list: () => book.entries, titleOf: wiTitle, badgesOf: wiBadges, isOff: e => !e.enabled, itemName: '條目', addLabel: '新增條目',
+    search: '搜尋條目（名稱、關鍵字、內容）',
+    matches: (e, q) => [e.comment, ...(e.keys || []), ...(e.secondary_keys || []), e.content].some(s => String(s || '').toLowerCase().includes(q)),
+    create: () => ({ id: Date.now(), comment: '', keys: [], secondary_keys: [], content: '', enabled: true, constant: false, selective: false, case_sensitive: false, insertion_order: 100, position: 'before_char', depth: 4, exclude_recursion: false, prevent_recursion: false }),
+    copy: e => ({ ...structuredClone(e), id: Date.now() }),
+    confirmDelete: e => askConfirm(`刪除條目「${wiTitle(e)}」？`),
+    empty: '沒有條目。按左下角的「＋ 新增條目」開始。',
+    fill: true,
+    editor: e => entryEl(e),
+  });
 
-  const entryEl = (e, i) => {
-    const paintBadges = () => paintChip(e);
+  // 函式宣告（會提前定義）：sideListEditor 建立時就會呼叫它畫出第一個條目
+  function entryEl(e) {
+    const paintBadges = () => se.paintItem(e);
     const bind = (el, key, conv = v => v) => { el.addEventListener('input', () => { e[key] = conv(el.type === 'checkbox' ? el.checked : el.value); paintBadges(); }); el.addEventListener('change', () => { e[key] = conv(el.type === 'checkbox' ? el.checked : el.value); paintBadges(); }); return el; };
     const toList = v => v.split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const content = bind(h('textarea', { rows: 13, value: e.content }), 'content'); // 原本 5 行太短，拉長到約 2.3～2.4 倍
@@ -95,6 +48,13 @@ function entriesEditor(book) {
     content.addEventListener('input', paintTok);
     const pos = bind(h('select', {}, h('option', { value: 'before_char' }, '角色設定之前'), h('option', { value: 'after_char' }, '角色設定之後'), h('option', { value: 'at_depth' }, '插入聊天紀錄（指定深度）')), 'position');
     pos.value = e.position;
+    // 深度只在「插入聊天紀錄」時有作用：其他位置時停用（數值保留）
+    const depth = bind(h('input', { type: 'number', min: 0, value: e.depth }), 'depth', Number);
+    const syncDepth = () => {
+      depth.disabled = pos.value !== 'at_depth';
+      depth.title = depth.disabled ? '插入位置選「插入聊天紀錄（指定深度）」時才有作用' : '';
+    };
+    pos.addEventListener('change', syncDepth); syncDepth();
     // 觸發方式：關鍵字觸發／常駐（永遠插入）。常駐時收起關鍵字欄位（資料保留，切回關鍵字觸發時還在）
     const keyBox = h('div', { class: 'form' },
       h('label', {}, h('span', {}, '關鍵字（最近幾則訊息裡出現其中任何一個，就插入這個條目；多個用半形「,」或全形「，」逗號分隔）'),
@@ -120,7 +80,8 @@ function entriesEditor(book) {
       msPill.style.width = on.offsetWidth + 'px';
       msPill.style.transform = `translateX(${on.offsetLeft}px)`;
     };
-    entryRO = new ResizeObserver(() => { placePill(false); placeEsPill(false); }); // 換條目時由 renderEditor 停止（callback 在畫面排版後才執行，這時兩個切換鈕都已經建立）
+    // 換條目時由 dispose 停止（callback 在畫面排版後才執行，這時兩個切換鈕都已經建立）
+    const entryRO = new ResizeObserver(() => { placePill(false); placeEsPill(false); });
     entryRO.observe(modeSwitch);
     const syncMode = animate => {
       for (const o of modeOpts) o.classList.toggle('on', (o.dataset.v === 'constant') === !!e.constant);
@@ -157,20 +118,23 @@ function entriesEditor(book) {
     };
     syncEnabled();
     entryRO.observe(enSwitch);
-    return h('div', { class: 'entry' },
-      h('div', { class: 'entry-body form' },
-        h('label', {}, h('span', {}, '名稱／備註'), bind(h('input', { type: 'text', value: e.comment }), 'comment')),
+    return {
+      // 名稱放在右上角，和複製、上移、下移、刪除同一行
+      head: h('label', {}, h('span', {}, '名稱／備註'), bind(h('input', { type: 'text', value: e.comment }), 'comment')),
+      dispose: () => { entryRO.disconnect(); paintCurTok = () => {}; },
+      body: h('div', { class: 'entry-body form' },
         h('div', { class: 'mode-line' }, h('span', {}, '觸發方式'), h('div', { class: 'mode-row' }, modeSwitch, enSwitch)),
         keyBox, constNote,
         h('label', {}, h('span', {}, '內容'), content, tok),
-        h('div', { class: 'row' },
-          h('label', {}, h('span', {}, '插入位置'), pos),
-          h('label', {}, h('span', {}, '深度（插入聊天紀錄時）'), bind(h('input', { type: 'number', min: 0, value: e.depth }), 'depth', Number)),
-          h('label', {}, h('span', {}, '排序（數字大者影響較大）'), bind(h('input', { type: 'number', value: e.insertion_order }), 'insertion_order', Number))),
-        h('div', { class: 'field-title' }, '遞迴設定'),
-        h('div', { class: 'row' },
-          h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: !!e.exclude_recursion }), 'exclude_recursion'), '不會被遞迴觸發'),
-          h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: !!e.prevent_recursion }), 'prevent_recursion'), '內容不觸發其他條目')),
+        // 插入位置、深度、排序和遞迴設定排成一行：數字欄位只要夠放數字的寬度，視窗窄時自動換行
+        h('div', { class: 'wi-place' },
+          h('label', { class: 'wi-pos' }, h('span', {}, '插入位置'), pos),
+          h('label', { class: 'wi-num' }, h('span', {}, '深度（插入聊天紀錄時）'), depth),
+          h('label', { class: 'wi-num' }, h('span', {}, '排序（數字大者影響較大）'), bind(h('input', { type: 'number', value: e.insertion_order }), 'insertion_order', Number)),
+          h('div', { class: 'wi-rec' }, h('span', {}, '遞迴設定（有開啟「遞迴掃描」時才有作用）'),
+            h('div', { class: 'wi-rec-checks' },
+              h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: !!e.exclude_recursion }), 'exclude_recursion'), '不會被遞迴觸發'),
+              h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: !!e.prevent_recursion }), 'prevent_recursion'), '內容不觸發其他條目')))),
         h('div', { class: 'muted small-note cs-help' },
           h('p', {}, h('b', {}, '插入位置：'), '條目被觸發後，放在送給 AI 的內容的哪個位置。'),
           h('p', {}, h('b', {}, '・角色設定之前：'), '放在角色卡前面。適合世界觀、地理、歷史這類背景知識。'),
@@ -181,11 +145,9 @@ function entriesEditor(book) {
           h('p', {}, h('b', {}, '排序：'), '同一個插入位置裡，數字大的排在後面、離對話較近，AI 比較會照做；觸發的條目超過 Token 預算時，也先保留數字大的（常駐條目一律保留）。想讓 AI 一定照做的內容，把插入位置改成「插入聊天紀錄（指定深度）」並把深度設小（例如 1～4），效果比調大排序更明顯。'),
           h('p', {}, h('b', {}, '遞迴設定：'), '有世界書開啟「遞迴掃描」時才有作用。'),
           h('p', {}, '不會被遞迴觸發：只有聊天訊息裡出現關鍵字才插入，其他條目的內容提到也不會帶出它。'),
-          h('p', {}, '內容不觸發其他條目：這個條目的內容不會再帶出其他條目，適合內容很長、提到很多名詞的條目。')),
-        h('div', { style: 'display:flex;gap:6px;justify-content:flex-end' },
-          h('button', { class: 'small', type: 'button', onclick: () => { book.entries.splice(i + 1, 0, { ...structuredClone(e), id: Date.now() }); select(i + 1); } }, '複製'),
-          h('button', { class: 'small danger', type: 'button', onclick: () => deleteEntry(i) }, '刪除'))));
-  };
+          h('p', {}, '內容不觸發其他條目：這個條目的內容不會再帶出其他條目，適合內容很長、提到很多名詞的條目。'))),
+    };
+  }
   wrap.append(
     h('div', { class: 'row' },
       h('label', {}, h('span', {}, '掃描深度（檢查最近幾則訊息）'), (() => { const el = h('input', { type: 'number', min: 1, value: book.scan_depth ?? 4 }); el.oninput = () => (book.scan_depth = +el.value); return el; })()),
@@ -202,8 +164,7 @@ function entriesEditor(book) {
       h('div', {}, h('b', {}, 'Token 預算：'), '關鍵字觸發的條目合計最多放多少 token，超過時先保留「排序」數字大的；單一條目比預算還長時不會被插入。最少 1024，建議 1024～4096（預設 2048）；條目多又長可以調大，但每次送出的內容也會變長。常駐條目不受限制。'),
       h('div', {}, h('b', {}, '遞迴掃描：'), '開啟後，這本世界書的條目也可以被「其他已插入條目的內容」觸發（最多再往下連鎖 2 層）。適合條目之間互相關聯的設定，例如「王國」條目提到的城市也一起帶出；但容易一次觸發很多條目。每個條目還可以個別設定「不會被遞迴觸發」或「內容不觸發其他條目」。'),
       h('div', {}, h('b', {}, '多本世界書：'), '同時套用好幾本世界書時（全域、角色連結、角色卡內嵌、大世界專屬），掃描深度與 Token 預算以數字最大的那本為準，大家一起使用；遞迴掃描則各本照自己的設定：沒開啟的世界書，條目只會被聊天訊息觸發。'))),
-    search, strip, editorBox);
-  select(0, false);
+    se.el);
   return wrap;
 }
 
@@ -285,7 +246,8 @@ async function openWorldEditor(id) {
   const baseline = snap();
   openModal('編輯世界書', body, [
     h('div', { class: 'left' }, h('button', { onclick: async () => { if (await confirmDiscard()) openWorlds(); } }, '← 返回')), // 返回放在左下角
-    h('button', { class: 'primary', onclick: () => saveBook().catch(fail) }, '儲存')], { wide: true, back: openWorlds, dirty: () => snap() !== baseline });
+    // 視窗大小和角色、世界編輯相同（寬 1600px、高度固定），條目多時比較好編輯
+    h('button', { class: 'primary', onclick: () => saveBook().catch(fail) }, '儲存')], { wide: 'xl', fixed: true, back: openWorlds, dirty: () => snap() !== baseline });
   // 儲存：打開之後在別處改過（card_stale）時，讓你選仍要覆蓋、重新讀取或取消
   async function saveBook() {
     w.name = name.value.trim() || '未命名';
@@ -331,16 +293,20 @@ function toastErrors(errs, suffix = '', max = 5) {
   if (errs.length > max) toast(`還有 ${errs.length - max} 個問題，修正上面的之後再儲存一次就會顯示`, true);
 }
 /**
- * 狀態欄位編輯器。lists = { char_fields: [...], user_fields: [...] }（直接修改這個物件）。world：大世界用（角色欄位所有成員共用）。
+ * 狀態欄位編輯器。lists = { char_fields: [...], user_fields: [...] }（直接修改這個物件）。world：大世界用。
  * preset：預設狀態編輯器裡用（只有欄位清單，沒有「從預設加入」與 token 數）。
- * 回傳 { el, check }：check() 在存檔前檢查名稱，有問題回傳錯誤訊息
+ * charTitle()：角色欄位的標題，回傳 null 時不顯示角色欄位（大世界還沒有角色時）；top：放在說明下面的元素（大世界的角色頭像列）。
+ * 大世界切換角色時，呼叫端把 lists.char_fields 換成那位角色的清單，再呼叫 refresh()。
+ * 回傳 { el, check, refresh }：check() 在存檔前檢查名稱，有問題回傳錯誤訊息
  */
-function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
-  const charTitle = world ? '每位角色的狀態（所有角色共用這些欄位）' : '角色的狀態';
+function statusFieldsEditor(lists, { world = false, preset = false, charTitle: titleOf = null, top = null, reservedKeys = null } = {}) {
+  const charTitle = () => (titleOf ? titleOf() : '角色的狀態');
   const wrap = h('div', { class: 'form' });
   // 新欄位的 key：f1、f2…／u1、u2…（避開已經用過的）。key 不會跟著名稱變，改名後已存的數值照樣對得上
-  const newKey = (list, prefix) => { let n = 1; while (list.some(f => f.key === prefix + n)) n++; return prefix + n; };
-  const SIDES = [['char_fields', world ? '每位角色' : '角色', 'f'], ['user_fields', '玩家', 'u']];
+  // reservedKeys()：另外要避開的 key（大世界：其他角色用過的，舊對話裡可能還有那些 key 的數值）
+  const newKey = (list, prefix) => { const rs = reservedKeys?.() || new Set(); let n = 1; while (list.some(f => f.key === prefix + n) || rs.has(prefix + n)) n++; return prefix + n; };
+  // 目前可以加欄位的兩邊（大世界還沒有角色時只有玩家）
+  const sides = () => [['char_fields', world ? '這位角色' : '角色', 'f'], ['user_fields', '玩家', 'u']].filter(([k]) => k !== 'char_fields' || charTitle() != null);
 
   // ---- 從預設加入：點一個狀態就加一個；「全部加入」把整個分類還沒有的加進去（角色的加到角色、玩家的加到玩家），不會取代原本的欄位 ----
   // 分類排成一行可以橫向捲動的標籤（和世界書條目一樣），點一個分類才在下面展開它的狀態；再點一次收起來
@@ -368,8 +334,8 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
     strip.scrollLeft += ev.deltaY; ev.preventDefault();
   }, { passive: false });
   const kindText = f => (f.type === 'number' ? (f.max ? `數值，最大 ${f.max}` : '數值') : '文字') + (f.initial !== '' && f.initial != null ? `，初始「${f.initial}」` : '');
-  const countOf = cat => SIDES.reduce((n, [k]) => n + cat[k].length, 0);
-  const addedOf = cat => SIDES.reduce((n, [k]) => n + cat[k].filter(f => hasName(k, f.name)).length, 0);
+  const countOf = cat => sides().reduce((n, [k]) => n + cat[k].length, 0);
+  const addedOf = cat => sides().reduce((n, [k]) => n + cat[k].filter(f => hasName(k, f.name)).length, 0);
   function paintPick() {
     if (!presets.some(c => c.id === openCat)) openCat = null; // 編輯預設後分類不見了：收起來
     const keep = strip.scrollLeft;
@@ -386,7 +352,7 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
     if (!cat) return catBox.replaceChildren();
     catBox.replaceChildren(...[cat].map(cat => {
       const left = countOf(cat) - addedOf(cat);
-      const sides = SIDES.filter(([k]) => cat[k].length).map(([k, label, prefix]) => {
+      const catSides = sides().filter(([k]) => cat[k].length).map(([k, label, prefix]) => {
         const full = lists[k].length >= STATUS_LIMITS.fields;
         return h('div', { class: 'pst-side' }, h('span', { class: 'pst-side-label' }, label),
           h('div', { class: 'pst-chips' }, cat[k].map(f => {
@@ -402,14 +368,14 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
           h('button', { type: 'button', class: 'small', disabled: !left, title: left ? '把這個分類還沒加入的狀態全部加入' : '這個分類的狀態都已經加入了',
             onclick: () => {
               let added = 0, skipped = 0;
-              for (const [k, , prefix] of SIDES) for (const f of cat[k]) {
+              for (const [k, , prefix] of sides()) for (const f of cat[k]) {
                 if (hasName(k, f.name)) continue;
                 if (addPreset(k, prefix, f)) added++; else skipped++;
               }
               render();
               toast(`已加入 ${added} 個狀態` + (skipped ? `；有 ${skipped} 個因為超過 ${STATUS_LIMITS.fields} 個欄位的上限沒有加入` : ''));
             } }, ic('plus', '全部加入'))),
-        sides.length ? sides : h('p', { class: 'muted small-note' }, '（這個分類還沒有狀態）'));
+        catSides.length ? catSides : h('p', { class: 'muted small-note' }, '（這個分類還沒有狀態）'));
     }));
   }
   const editPresetsBtn = h('button', { type: 'button', class: 'small sf-presets-btn', title: '新增、修改「從預設加入」裡的分類與狀態（所有角色共用）',
@@ -455,9 +421,10 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
       ic('plus', '新增欄位'))));
   }
   function render() {
-    const a = listEditor('char_fields', charTitle, 'f', '沒有角色狀態欄位。'), b = listEditor('user_fields', '玩家的狀態', 'u', '沒有玩家狀態欄位。');
-    a.classList.add('sf-list-char_fields'); b.classList.add('sf-list-user_fields');
-    body.replaceChildren(a, b);
+    const t = charTitle();
+    const a = t == null ? null : listEditor('char_fields', t, 'f', '沒有角色狀態欄位。'), b = listEditor('user_fields', '玩家的狀態', 'u', '沒有玩家狀態欄位。');
+    a?.classList.add('sf-list-char_fields'); b.classList.add('sf-list-user_fields');
+    body.replaceChildren(...[a, b].filter(Boolean));
     if (!preset) { paintPick(); updTok(); }
   }
   // 送給 AI 的狀態欄說明大約多少 token（說明文字由伺服器產生：lib/status.js 的 statusNote；打字時等一下再問）
@@ -479,15 +446,16 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
   else wrap.append(
     h('div', { class: 'sf-top' },
       h('p', { class: 'muted small-note grow' }, world
-        ? '對話頁右側的狀態欄會顯示這些欄位：每位角色各自一份「角色的狀態」，玩家的狀態只有一份。角色發言時只更新自己的狀態，旁白可以一次更新好幾位；你也可以在面板上手動修改。表情圖用各角色卡自己的。'
+        ? '對話頁右側的狀態欄會顯示這些欄位：每位角色有自己的「角色的狀態」（加入角色時先帶入角色卡的欄位，之後可以在這裡修改，不會改到角色卡），玩家的狀態只有一份。點下面的頭像切換要編輯的角色；開啟「所有角色同步」時，修改會套用到每位角色。角色發言時只更新自己的狀態，旁白可以一次更新好幾位；你也可以在面板上手動修改。表情圖用各角色卡自己的。'
         : '對話頁右側的狀態欄會顯示這些欄位。AI 每次回覆時會依照「說明」更新數值，你也可以在面板上手動修改。數值欄位填了最大值時會畫進度條。'),
       editPresetsBtn),
+    ...(top ? [top] : []),
     h('div', { class: 'pst-pick' },
       h('div', { class: 'sf-top' }, h('b', { class: 'pst-label' }, '從預設加入'),
         h('span', { class: 'muted small-note' }, '點分類展開，可選擇預設狀態加入下方。點選「全部加入」可加入整個分類，已經有同名欄位的會略過，不會取代原本的欄位。加入後也可以再修改。')),
       strip, catBox),
     body, tok);
-  return { el: wrap, check: () => statusListErrors(lists) }; // 所有問題的錯誤訊息（空陣列＝沒問題）
+  return { el: wrap, check: () => statusListErrors(lists), refresh: render }; // check：所有問題的錯誤訊息（空陣列＝沒問題）
 }
 
 /**
@@ -497,42 +465,28 @@ function statusFieldsEditor(lists, { world = false, preset = false } = {}) {
 async function openStatusPresetEditor({ onSaved } = {}) {
   const cats = structuredClone(await statusPresets());
   const baseline = JSON.stringify(cats);
-  let cur = 0;
-  const catList = h('div', { class: 'pst-cats' });
-  const pane = h('div', { class: 'pst-pane' });
-  const addCat = () => {
-    if (cats.length >= PRESET_LIMITS.cats) return toast(`最多 ${PRESET_LIMITS.cats} 個分類`, true);
-    cats.push({ id: '', name: '新分類', char_fields: [], user_fields: [] });
-    cur = cats.length - 1; paint();
-    pane.querySelector('.pst-cat-name')?.select();
-  };
-  const paintList = () => catList.replaceChildren(
-    ...cats.map((c, i) => h('button', { type: 'button', class: 'pst-cat-btn' + (i === cur ? ' on' : ''), onclick: () => { cur = i; paint(); } },
-      h('span', { class: 'grow' }, c.name.trim() || '（未命名）'), h('span', { class: 'muted' }, String(c.char_fields.length + c.user_fields.length)))),
-    h('button', { type: 'button', class: 'small', disabled: cats.length >= PRESET_LIMITS.cats, onclick: addCat }, ic('plus', '新增分類')));
-  function paint() {
-    paintList();
-    const c = cats[cur];
-    if (!c) return pane.replaceChildren(h('p', { class: 'muted' }, '還沒有分類。按左邊的「新增分類」開始。'));
-    const name = h('input', { type: 'text', class: 'pst-cat-name', value: c.name, maxlength: PRESET_LIMITS.name, placeholder: '分類名稱（必填）' });
-    name.oninput = () => { c.name = name.value; paintList(); };
-    const move = dir => { const j = cur + dir; [cats[cur], cats[j]] = [cats[j], cats[cur]]; cur = j; paint(); };
-    const ed = statusFieldsEditor(c, { preset: true });
-    // 欄位數量顯示在左邊清單：新增、刪除欄位時更新
-    ed.el.addEventListener('click', () => setTimeout(paintList));
-    pane.replaceChildren(
-      h('div', { class: 'pst-pane-head' },
-        h('label', { class: 'grow' }, h('span', {}, '分類名稱'), name),
-        h('div', { class: 'sf-btns' },
-          h('button', { type: 'button', class: 'icon', title: '上移', disabled: cur === 0, onclick: () => move(-1) }, icon('chevron-up')),
-          h('button', { type: 'button', class: 'icon', title: '下移', disabled: cur === cats.length - 1, onclick: () => move(1) }, icon('chevron-down')),
-          h('button', { type: 'button', class: 'icon', title: '刪除這個分類', onclick: async () => {
-            if ((c.char_fields.length || c.user_fields.length) && !await askConfirm(`刪除分類「${c.name.trim() || '（未命名）'}」？\n裡面的 ${c.char_fields.length + c.user_fields.length} 個狀態會一起刪除（按「儲存」才會生效）。`, { okText: '刪除', danger: true })) return;
-            cats.splice(cur, 1); cur = Math.max(0, Math.min(cur, cats.length - 1)); paint();
-          } }, icon('trash-2')))),
-      h('p', { class: 'muted small-note' }, '角色的狀態會加到角色那邊，玩家的狀態會加到玩家那邊。「說明」是給 AI 看的填寫規則，寫得越具體（範圍、什麼時候變、一次變多少），AI 越不容易亂填；玩家的狀態送出時會自動標註是 {{user}} 的，說明不用寫主詞。'),
-      ed.el);
-  }
+  const countOf = c => c.char_fields.length + c.user_fields.length;
+  // 左邊分類清單（× 刪除、可以拖曳換順序、「新增分類」固定在最下方），右邊編輯選中的分類（右上角有上移、下移、刪除）
+  const se = sideListEditor({
+    list: () => cats, itemName: '分類', addLabel: '新增分類',
+    titleOf: c => c.name.trim() || '（未命名）',
+    badgesOf: c => [h('span', { class: 'badge' }, `${countOf(c)} 個狀態`)],
+    create: () => ({ id: '', name: '新分類', char_fields: [], user_fields: [] }),
+    canAdd: () => cats.length < PRESET_LIMITS.cats, addLimit: `最多 ${PRESET_LIMITS.cats} 個分類`,
+    confirmDelete: c => !countOf(c) || askConfirm(`刪除分類「${c.name.trim() || '（未命名）'}」？\n裡面的 ${countOf(c)} 個狀態會一起刪除（按「儲存」才會生效）。`, { okText: '刪除', danger: true }),
+    empty: '還沒有分類。按左下角的「＋ 新增分類」開始。',
+    editor: c => {
+      const name = h('input', { type: 'text', class: 'pst-cat-name', value: c.name, maxlength: PRESET_LIMITS.name, placeholder: '分類名稱（必填）' });
+      name.oninput = () => { c.name = name.value; se.paintItem(c); };
+      const ed = statusFieldsEditor(c, { preset: true });
+      // 欄位數量顯示在左邊清單：新增、刪除欄位時更新
+      ed.el.addEventListener('click', () => setTimeout(() => se.paintItem(c)));
+      return {
+        head: h('label', {}, h('span', {}, '分類名稱'), name),
+        body: [h('p', { class: 'muted small-note' }, '角色的狀態會加到角色那邊，玩家的狀態會加到玩家那邊。「說明」是給 AI 看的填寫規則，寫得越具體（範圍、什麼時候變、一次變多少），AI 越不容易亂填；玩家的狀態送出時會自動標註是 {{user}} 的，說明不用寫主詞。'), ed.el],
+      };
+    },
+  });
   const close = async () => {
     if (JSON.stringify(cats) !== baseline && !await askConfirm('放棄還沒儲存的修改？', { okText: '放棄修改', cancelText: '繼續編輯', danger: true })) return;
     ov.remove();
@@ -549,7 +503,7 @@ async function openStatusPresetEditor({ onSaved } = {}) {
     const names = cats.map(c => c.name.trim());
     for (const dup of new Set(names.filter((n, i) => n && names.indexOf(n) !== i))) errs.add(`有多個分類都叫「${dup}」`);
     if (errs.size) {
-      if (first >= 0) { cur = first; paint(); }
+      if (first >= 0) se.select(first);
       return toastErrors([...errs]);
     }
     try {
@@ -565,20 +519,19 @@ async function openStatusPresetEditor({ onSaved } = {}) {
     try {
       const d = await api('GET', '/api/settings/defaults');
       cats.splice(0, cats.length, ...structuredClone(d.status_presets || []));
-      cur = 0; paint();
+      se.select(0);
     } catch (e) { fail(e); }
   };
   const ov = h('div', { class: 'crop-overlay' },
     h('div', { class: 'crop-box pst-box' },
       h('div', { class: 'pick-head' }, h('h3', {}, '編輯預設狀態'), h('button', { class: 'icon', title: '關閉', onclick: close }, icon('x'))),
       h('p', { class: 'muted small-note' }, '這裡的分類與狀態會出現在角色、世界編輯頁「狀態欄」分頁的「從預設加入」，所有角色共用。修改這裡不會改到已經加到角色卡上的欄位。'),
-      h('div', { class: 'pst-body' }, catList, pane),
+      se.el,
       h('div', { class: 'pst-foot' },
         h('button', { type: 'button', onclick: restore }, ic('list-restart', '還原內建預設')),
         h('span', { class: 'grow' }),
         h('button', { type: 'button', onclick: close }, '取消'),
         h('button', { type: 'button', class: 'primary', onclick: save }, '儲存'))));
-  paint();
   document.body.append(ov);
 }
 
