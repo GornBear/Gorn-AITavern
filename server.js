@@ -144,13 +144,16 @@ function resolveOwner(key) {
           const entries = (book.entries || []).filter(e => !off.has('emb:' + e.id));
           if (entries.length) books.push({ name: m.ch.data.name + '（內嵌）', ...book, entries, _key: 'emb:' + m.id });
         }
-        if (m.book_linked !== false && m.ch.world_id && !ids.has(m.ch.world_id)) {
+        // 連結的世界書（可以好幾本）：book_linked＝false 是舊資料「整個關掉」，lnkbook:<id> 是關掉其中一本
+        // 條目的開關是 lnk:<世界書 id>:<條目 id>；舊資料只能連結一本，lnk:<條目 id> 指的是第一本
+        if (m.book_linked !== false) (m.ch.world_ids || []).forEach((wid, i) => {
+          if (ids.has(wid) || off.has('lnkbook:' + wid)) return;
           try {
-            const wb = store.getWorld(m.ch.world_id);
-            const entries = (wb.entries || []).filter(e => !off.has('lnk:' + e.id));
-            if (entries.length) books.push({ ...wb, entries, _key: 'w:' + m.ch.world_id });
+            const wb = store.getWorld(wid);
+            const entries = (wb.entries || []).filter(e => !off.has(`lnk:${wid}:${e.id}`) && !(i === 0 && off.has('lnk:' + e.id)));
+            if (entries.length) books.push({ ...wb, entries, _key: 'w:' + wid });
           } catch { /* 已刪除 */ }
-        }
+        });
       }
       return books;
     };
@@ -485,7 +488,7 @@ function booksFor(chars, settings) {
   const ids = new Set(settings.world_ids || []);
   for (const ch of chars) {
     if (ch.data.character_book) books.push({ name: ch.data.name + '（內嵌）', ...ch.data.character_book, _key: 'emb:' + ch.id });
-    if (ch.world_id) ids.add(ch.world_id);
+    for (const wid of ch.world_ids || []) ids.add(wid); // 角色連結的全域世界書（可以好幾本）
   }
   for (const id of ids) { try { books.push({ ...store.getWorld(id), _key: 'w:' + id }); } catch { /* 已刪除 */ } }
   return books;
@@ -1824,9 +1827,13 @@ route('PUT', '/api/characters/:id', async (req, res, p) => {
   const body = await readJsonBody(req);
   const cur = store.getCharacter(p.id);
   checkCardVer('char', p.id, body);
+  // 連結的全域世界書：world_ids（清單）；舊的 world_id（一本或 null）也接受。先檢查，格式不對時整個不存
+  const worldIds = body.world_ids !== undefined ? body.world_ids : body.world_id !== undefined ? (body.world_id ? [body.world_id] : []) : undefined;
+  if (worldIds !== undefined && (!Array.isArray(worldIds) || worldIds.length > 50 || !worldIds.every(x => typeof x === 'string' && /^[\w-]{1,80}$/.test(x))))
+    throw Object.assign(new Error('連結的世界書（world_ids）要是世界書 ID 的清單'), { status: 400 });
   const images = imagesFrom(body);
   if (body.data || Object.keys(images).length) store.saveCharacter(p.id, body.data ? normalizeCard(body.data) : cur.data, images);
-  if (body.world_id !== undefined) store.setCharacterWorld(p.id, body.world_id);
+  if (worldIds !== undefined) store.setCharacterWorlds(p.id, worldIds);
   send(res, 200, withCardVer('char', p.id, store.getCharacter(p.id)));
 });
 route('DELETE', '/api/characters/:id', async (req, res, p) => {

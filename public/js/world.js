@@ -56,10 +56,10 @@ async function openWorldDetail(id) {
 }
 
 /** 在對話框上方疊一層選單（不會關掉正在編輯的視窗） */
-function overlayPanel(title, content, onClose) {
+function overlayPanel(title, content, onClose, cls = '') {
   const close = () => { ov.remove(); onClose?.(); };
   const ov = h('div', { class: 'crop-overlay' },
-    h('div', { class: 'crop-box pick-box' },
+    h('div', { class: ('crop-box pick-box ' + cls).trim() },
       h('div', { class: 'pick-head' }, h('h3', {}, title), h('button', { class: 'icon', title: '關閉', onclick: close }, icon('x'))),
       content));
   document.body.append(ov);
@@ -83,13 +83,24 @@ async function openBigWorldEditor(id, { back } = {}) {
   // 世界書：全域世界書清單＋成員角色卡（需要時才讀取，看它們帶了哪些世界書）
   const lorebooks = await api('GET', '/api/worlds').catch(() => []);
   const cardCache = {};
-  const bookCache = {}; // 角色卡連結的世界書（要列出每個條目）
+  const bookCache = {}; // 角色卡連結的世界書（要列出每個條目；一個角色可以連結好幾本）
   const loadCard = async mid => {
     if (!cardCache[mid]) cardCache[mid] = await api('GET', `/api/characters/${mid}`).catch(() => null);
-    const wid = cardCache[mid]?.world_id;
-    if (wid && !bookCache[wid]) bookCache[wid] = await api('GET', `/api/worlds/${wid}`).catch(() => null);
+    await Promise.all((cardCache[mid]?.world_ids || []).filter(wid => !(wid in bookCache)).map(async wid => {
+      bookCache[wid] = null; // 讀取中：不重複讀
+      bookCache[wid] = await api('GET', `/api/worlds/${wid}`).catch(() => null);
+    }));
   };
   await Promise.all(d.members.map(m => loadCard(m.id)));
+  // 舊資料只能連結一本：整個關掉是 book_linked＝false、條目是 lnk:<條目 id>。換成每本各自的寫法
+  // （lnkbook:<世界書 id>＝關掉那一本、lnk:<世界書 id>:<條目 id>＝關掉那個條目）；伺服器兩種都看得懂
+  for (const m of d.members) {
+    const wids = cardCache[m.id]?.world_ids;
+    if (!wids?.length) continue; // 沒有連結世界書（或角色卡讀不到）：保持原樣
+    const off = (m.book_off || []).map(k => (/^lnk:[^:]+$/.test(k) && wids[0] ? `lnk:${wids[0]}:${k.slice(4)}` : k));
+    if (m.book_linked === false) off.push(...wids.map(wid => 'lnkbook:' + wid));
+    m.book_off = [...new Set(off)]; m.book_linked = true;
+  }
   const cover = { url: null, remove: false };
   const charOf = mid => state.chars.find(c => c.id === mid);
   // ---------- 狀態欄（格式和角色卡相同）：玩家欄位一份；角色欄位每位角色各自一份 ----------
@@ -284,41 +295,40 @@ async function openBigWorldEditor(id, { back } = {}) {
       const c = charOf(m.id) || m;
       m.book_off = m.book_off || [];
       const embEntries = card?.data.character_book?.entries || [];
-      const linkedBook = card?.world_id ? bookCache[card.world_id] : null;
-      // 一本世界書：上面是整本的開關，下面每個條目各自一個開關
-      const bookBlock = (flagKey, prefix, title, entries) => {
+      const linkedBooks = (card?.world_ids || []).map(wid => bookCache[wid] && { ...bookCache[wid], id: wid }).filter(Boolean);
+      const toggleOff = (key, on) => { m.book_off = on ? m.book_off.filter(k => k !== key) : [...new Set([...m.book_off, key])]; };
+      // 一本世界書：上面是整本的開關，下面每個條目各自一個開關。
+      // isOn()／setOn(on)：整本的開關（內嵌的是 book_embedded；連結的每本各自是 book_off 裡的 lnkbook:<id>）
+      const bookBlock = (isOn, setOn, prefix, title, entries) => {
         const list = h('div', { class: 'book-entries' }, entries.map(e => {
           const key = prefix + e.id;
           const label = e.comment?.trim() || (e.keys || []).join('、') || '（未命名條目）';
           return h('label', { class: 'check book-entry', title: (e.content || '').slice(0, 200) },
-            h('input', { type: 'checkbox', checked: !m.book_off.includes(key), onchange: ev => {
-              m.book_off = ev.target.checked ? m.book_off.filter(k => k !== key) : [...new Set([...m.book_off, key])];
-            } }),
+            h('input', { type: 'checkbox', checked: !m.book_off.includes(key), onchange: ev => toggleOff(key, ev.target.checked) }),
             h('span', {}, label), e.constant ? h('span', { class: 'tag' }, '常駐') : (e.keys || []).length ? h('span', { class: 'muted ek' }, (e.keys || []).slice(0, 4).join('、')) : null);
         }));
-        list.classList.toggle('off', m[flagKey] === false);
+        list.classList.toggle('off', !isOn());
         return h('div', { class: 'book-block' },
           h('label', { class: 'check book-head' },
-            h('input', { type: 'checkbox', checked: m[flagKey] !== false, onchange: ev => { m[flagKey] = ev.target.checked; list.classList.toggle('off', !ev.target.checked); } }),
+            h('input', { type: 'checkbox', checked: isOn(), onchange: ev => { setOn(ev.target.checked); list.classList.toggle('off', !ev.target.checked); } }),
             h('b', {}, title), h('span', { class: 'muted' }, `${entries.length} 條`)),
           list);
       };
       memberBooks.append(h('div', { class: 'book-member' },
         h('div', { class: 'book-who' }, avatarEl({ ...c, id: m.id }, 'm-av'), h('b', {}, c.name)),
         h('div', { class: 'book-opts' },
-          embEntries.length ? bookBlock('book_embedded', 'emb:', '內嵌世界書', embEntries) : null,
-          linkedBook ? bookBlock('book_linked', 'lnk:', `連結的世界書：${linkedBook.name}`, linkedBook.entries || []) : null,
-          !card ? h('span', { class: 'muted' }, '讀取中…') : !embEntries.length && !linkedBook ? h('span', { class: 'muted' }, '這張角色卡沒有世界書') : null)));
+          embEntries.length ? bookBlock(() => m.book_embedded !== false, on => (m.book_embedded = on), 'emb:', '內嵌世界書', embEntries) : null,
+          ...linkedBooks.map(b => bookBlock(() => !m.book_off.includes('lnkbook:' + b.id), on => toggleOff('lnkbook:' + b.id, on),
+            `lnk:${b.id}:`, `連結的世界書：${b.name}`, b.entries || [])),
+          !card ? h('span', { class: 'muted' }, '讀取中…') : !embEntries.length && !linkedBooks.length ? h('span', { class: 'muted' }, '這張角色卡沒有世界書') : null)));
     }
     memberBooks.append(h('p', { class: 'muted small-note' }, '輪流發言時，角色卡帶來的世界書只會在該角色發言時使用；世界專屬的世界書所有角色都會用到。全域世界書（設定 → 提示詞設定）一律生效。'));
   }
   const wbook = d.character_book ? structuredClone(d.character_book) : { name: '', entries: [], scan_depth: 4, token_budget: 2048, recursive_scanning: false };
-  const worldBookChecks = lorebooks.map(b => h('label', { class: 'check' },
-    h('input', { type: 'checkbox', value: b.id, checked: (d.world_ids || []).includes(b.id) }), `${b.name}（${b.count} 條）`));
+  const worldIds = [...(d.world_ids || [])]; // 世界專屬：連結的全域世界書
   const bookPane = h('div', { class: 'form' },
     memberBooks,
-    h('fieldset', {}, h('legend', {}, '世界專屬：連結世界書'),
-      worldBookChecks.length ? worldBookChecks : h('p', { class: 'muted small-note' }, '還沒有世界書，可以在首頁右上的「世界書」建立或匯入。')),
+    worldLinkPicker(lorebooks, worldIds, { label: '世界專屬：連結全域世界書', note: lorebooks.length ? '這個世界裡所有角色都會用到' : '還沒有世界書，可以在首頁右上的「世界書」建立或匯入' }),
     h('fieldset', {}, h('legend', {}, '世界專屬：內嵌在世界卡裡的世界書'), entriesEditor(wbook)));
   const renderPanel = () => {
     memberPanel.innerHTML = '';
@@ -409,22 +419,44 @@ async function openBigWorldEditor(id, { back } = {}) {
           h('span', { class: 'muted small-note' }, '輪流發言時，每個角色只拿到自己的完整角色卡，其他角色只看得到這裡寫的內容，避免知道別人卡裡才有的秘密。'));
       })()));
   };
+  // 加入角色：上面是搜尋欄（名稱、標籤），下面是角色清單（頭像、名稱、標籤）
   function openPicker() {
     const avail = state.chars.filter(c => !d.members.some(m => m.id === c.id));
     const list = h('div', { class: 'pick-list' });
+    const search = h('input', { type: 'search', class: 'wi-search pick-search', placeholder: '搜尋角色（名稱、標籤）' });
+    const none = h('p', { class: 'muted pick-none', hidden: true }, '沒有符合的角色');
+    const items = [];
     let close;
     for (const c of avail) {
-      list.append(h('button', { type: 'button', class: 'pick-item', onclick: async () => {
+      const tags = (c.tags || []).filter(Boolean);
+      const el = h('button', { type: 'button', class: 'pick-item', onclick: async () => {
         const m = { id: c.id, name: c.name, sys_mode: 'full', sys_custom: '', book_embedded: true, book_linked: true, status_fields: [] };
         d.members.push(m);
         selected = c.id; close();
         await loadCard(c.id);
         await adoptMemberStatus(m).catch(fail); // 帶入角色卡的狀態欄位
         renderMembers();
-      } }, avatarEl(c, 'm-av'), h('span', {}, c.name)));
+      } }, avatarEl(c, 'm-av'), h('span', { class: 'pick-text' }, h('span', { class: 'pick-name' }, c.name),
+        tags.length ? h('span', { class: 'muted pick-tags' }, tags.join('、')) : null));
+      items.push([el, [c.name, ...tags].join(' ').toLowerCase()]);
+      list.append(el);
     }
+    list.append(none);
+    search.addEventListener('input', () => {
+      const q = search.value.trim().toLowerCase();
+      let n = 0;
+      for (const [el, text] of items) { el.hidden = !!q && !text.includes(q); if (!el.hidden) n++; }
+      none.hidden = !!n || !items.length;
+    });
+    // 按 Enter：只剩一個符合的角色時直接加入
+    search.addEventListener('keydown', ev => {
+      if (ev.key !== 'Enter' || ev.isComposing) return;
+      const shown = items.filter(([el]) => !el.hidden);
+      if (shown.length === 1) { ev.preventDefault(); shown[0][0].click(); }
+    });
     if (!avail.length) list.append(h('p', { class: 'muted' }, state.chars.length ? '所有角色都已經加入了。' : '還沒有角色，請先到首頁匯入或建立角色。'));
-    close = overlayPanel('加入角色', list);
+    close = overlayPanel('加入角色', h('div', { class: 'pick-body' }, avail.length ? search : null, list), null, 'pick-member');
+    if (avail.length) search.focus();
   }
 
   // 開場白：一串訊息，每則選擇由誰說（旁白、某位角色或你自己）；下方點頭像加入一則
@@ -599,7 +631,7 @@ async function openBigWorldEditor(id, { back } = {}) {
         book_embedded: m.book_embedded !== false, book_linked: m.book_linked !== false, book_off: m.book_off || [],
         // 狀態欄：同步關閉時才存每位角色自己的欄位（同步時用共用的 status.char_fields）
         ...(statusSync ? {} : { status_fields: structuredClone(m.status_fields || []) }) })),
-      world_ids: worldBookChecks.map(l => $('input', l)).filter(i => i.checked).map(i => i.value),
+      world_ids: [...worldIds],
       character_book: wbook.entries.length ? { ...wbook, name: wbook.name || f.name.value.trim() } : null,
       status: (statusSync && sharedFields.length) || statusLists.user_fields.length
         ? structuredClone({ char_fields: statusSync ? sharedFields : [], user_fields: statusLists.user_fields }) : null,

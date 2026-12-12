@@ -263,6 +263,33 @@ async function openWorldEditor(id) {
   }
 }
 
+/**
+ * 連結全域世界書（一行）：已連結的用小標籤顯示（× 取消連結），右邊的「＋ 加入世界書…」選單從清單裡選。
+ * 角色編輯與大世界編輯共用。books：GET /api/worlds 的清單（{ id, name, count }）；ids：連結的 ID 清單（直接修改這個陣列）。
+ * 清單讀不到或那本已經刪除時，標籤顯示「已刪除的世界書」，不會自動拿掉（按 × 才取消）
+ */
+function worldLinkPicker(books, ids, { label = '連結全域世界書', note = '', onChange } = {}) {
+  const chips = h('div', { class: 'wl-chips' });
+  const addSel = h('select', { class: 'wl-add', 'aria-label': '加入要連結的世界書' });
+  addSel.onchange = () => { if (addSel.value && !ids.includes(addSel.value)) { ids.push(addSel.value); paint(); onChange?.(); } };
+  function paint() {
+    const byId = new Map(books.map(b => [b.id, b]));
+    chips.replaceChildren(...ids.map(id => {
+      const b = byId.get(id);
+      return h('span', { class: 'wl-chip' + (b ? '' : ' missing'), title: b ? `${b.name}（${b.count} 條）` : '找不到這本世界書（可能已經刪除），按 × 取消連結' },
+        h('span', { class: 't' }, b ? b.name : '（已刪除的世界書）'), b ? h('span', { class: 'n' }, `${b.count} 條`) : null,
+        h('button', { type: 'button', class: 'wl-x', title: '取消連結', 'aria-label': `取消連結${b ? '「' + b.name + '」' : ''}`,
+          onclick: () => { ids.splice(ids.indexOf(id), 1); paint(); onChange?.(); } }, '×'));
+    }));
+    const left = books.filter(b => !ids.includes(b.id));
+    addSel.replaceChildren(h('option', { value: '' }, !books.length ? '（還沒有世界書）' : left.length ? '＋ 加入世界書…' : '（都已經連結了）'),
+      ...left.map(b => h('option', { value: b.id }, `${b.name}（${b.count} 條）`)));
+    addSel.value = ''; addSel.disabled = !left.length;
+  }
+  paint();
+  return h('div', { class: 'wl-row' }, h('span', { class: 'wl-label' }, label), chips, addSel, note ? h('span', { class: 'muted small-note wl-note' }, note) : null);
+}
+
 // ===================== 角色卡編輯器 =====================
 
 /** back：按上一頁時回到哪個視窗（從角色介紹打開時回到介紹） */
@@ -775,8 +802,7 @@ async function openCharEditor(ch, { back } = {}) {
 
   // 內嵌世界書
   const book = d.character_book || { name: '', entries: [], scan_depth: 4, token_budget: 2048, recursive_scanning: false };
-  const worldSel = h('select', {}, h('option', { value: '' }, '（不連結）'), worlds.map(w => h('option', { value: w.id }, w.name)));
-  worldSel.value = ch?.world_id || '';
+  const worldIds = [...(ch?.world_ids || [])]; // 連結的全域世界書（可以好幾本）
 
   // 狀態欄的欄位
   const rawStatus = d.extensions?.[STATUS_EXT];
@@ -825,7 +851,7 @@ async function openCharEditor(ch, { back } = {}) {
     ['狀態欄', statusEd.el],
     ['表情圖', exprEd.el],
     ['世界書', h('div', { class: 'form' },
-      h('label', {}, h('span', {}, '連結全域世界書（只對此角色生效）'), worldSel),
+      worldLinkPicker(worlds, worldIds, { note: '只對這個角色生效，和下方的內嵌世界書一起使用' }),
       h('fieldset', {}, h('legend', {}, '角色內嵌世界書'), entriesEditor(book)))],
   ];
   f.tags.value = (d.tags || []).join(', ');
@@ -856,13 +882,13 @@ async function openCharEditor(ch, { back } = {}) {
     if (exprState.default) ext.ai_tavern_expressions = { default: exprState.default }; else delete ext.ai_tavern_expressions; // 預設表情
     d.extensions = ext;
     d.character_book = book.entries.length ? { ...book, name: book.name || d.name } : null;
-    const payload = { data: d, cover: img.cover || undefined, avatar: img.avatar || undefined, remove_avatar: img.removeAvatar || undefined, world_id: worldSel.value || null };
+    const payload = { data: d, cover: img.cover || undefined, avatar: img.avatar || undefined, remove_avatar: img.removeAvatar || undefined, world_ids: worldIds };
     saving = true;
     try {
       let id;
       if (!savedId) {
         id = (await api('POST', '/api/characters', payload)).id;
-        ver.base = (await api('PUT', `/api/characters/${id}`, worldSel.value ? { world_id: worldSel.value } : {})).ver;
+        ver.base = (await api('PUT', `/api/characters/${id}`, worldIds.length ? { world_ids: worldIds } : {})).ver;
       } else {
         id = savedId;
         const put = force => api('PUT', `/api/characters/${id}`, { ...payload, base_ver: ver.base ?? undefined, ...(force ? { force: true } : {}) });
@@ -914,7 +940,7 @@ async function openCharEditor(ch, { back } = {}) {
     h('button', { class: 'primary', onclick: () => save(true) }, '儲存並關閉')));
   // 還沒儲存的修改：和打開時（或上次儲存時）的內容比較
   const TEXT_KEYS = ['name', 'tags', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'creator_notes', 'system_prompt', 'post_history_instructions', 'creator', 'character_version'];
-  const snap = () => JSON.stringify([TEXT_KEYS.map(k => f[k].value), blocks, book, worldSel.value, img.cover, img.avatar, img.removeAvatar, statusLists, exprState.default]);
+  const snap = () => JSON.stringify([TEXT_KEYS.map(k => f[k].value), blocks, book, worldIds, img.cover, img.avatar, img.removeAvatar, statusLists, exprState.default]);
   let baseline = snap();
   markSaved = () => { baseline = snap(); };
   openModal(isNew ? '建立新角色' : `角色設定：${ch.data.name}`, h('div', {}, tabBar, ...panes), foot, { wide: 'xl', fixed: true, back, dirty: () => snap() !== baseline });

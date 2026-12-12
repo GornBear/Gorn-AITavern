@@ -121,7 +121,7 @@ function rawReq(method, url, headers = {}, body) {
   ] });
   ok(r.status === 200 && r.data.entries.length === 4, '儲存世界書');
   r = await j('PUT', `/api/characters/${id}`, { world_id: wid });
-  ok(r.data.world_id === wid, '角色連結世界書');
+  ok(r.data.world_ids?.length === 1 && r.data.world_ids[0] === wid && !('world_id' in r.data), '角色連結世界書（舊的 world_id 寫法也接受，存成 world_ids 清單）');
 
   // 生成
   let ev = await gen({ char_id: id, chat_id: chatId, mode: 'normal', user_message: '我想喝石榴汽水' });
@@ -710,6 +710,43 @@ function rawReq(method, url, headers = {}, body) {
   allW = lastReq().messages.map(m => m.content).join('\n');
   ok(!allW.includes('WI_POMEGRANATE') && allW.includes('WI_CONST'), '角色卡世界書：可以個別關掉某個條目，其他條目照常');
   ok((await j('GET', `/api/bigworlds/${wid2}`)).data.members[0].book_off[0] === 'lnk:' + pom.id, '儲存個別關掉的條目');
+  // ===== 角色連結好幾本全域世界書 =====
+  {
+    const w3 = (await j('POST', '/api/worlds', { name: '第二本', entries: [{ comment: '第二本的石榴', keys: ['石榴'], content: 'WI_SECOND_BOOK', enabled: true, position: 'before_char', insertion_order: 50 }] })).data.id;
+    const e3 = (await j('GET', `/api/worlds/${w3}`)).data.entries[0];
+    r = await j('PUT', `/api/characters/${id}`, { world_ids: [wid, w3, w3] });
+    ok(r.status === 200 && JSON.stringify(r.data.world_ids) === JSON.stringify([wid, w3]), '角色可以連結好幾本世界書（重複的只留一個）');
+    const before = (await j('GET', `/api/characters/${id}`)).data;
+    r = await j('PUT', `/api/characters/${id}`, { data: { ...before.data, name: '不該存進去' }, world_ids: 'abc', base_ver: before.ver });
+    const after = (await j('GET', `/api/characters/${id}`)).data;
+    ok(r.status === 400 && after.data.name === before.data.name && after.world_ids.length === 2, '連結的世界書格式不對：400，角色卡也不會存');
+    // 單獨對話：兩本都會用到
+    const mc = (await j('POST', `/api/characters/${id}/chats`, {})).data;
+    await gen({ char_id: id, chat_id: mc.id, mode: 'normal', user_message: '石榴' });
+    let all = allText(lastReq());
+    ok(all.includes('WI_POMEGRANATE') && all.includes('WI_SECOND_BOOK'), '單獨對話：連結的每一本世界書都會用到');
+    // 對話設定的世界書清單：兩本都列出來
+    const bl = (await j('GET', `/api/characters/${id}/chats/${mc.id}/books`)).data;
+    ok(bl.some(b => b.key === 'w:' + wid) && bl.some(b => b.key === 'w:' + w3), '對話設定：連結的每一本世界書都可以個別停用');
+    // 大世界：每本連結的世界書可以各自關掉（lnkbook:<id>），條目用 lnk:<世界書 id>:<條目 id>
+    await j('PUT', `/api/bigworlds/${wid2}`, { data: { name: '星之鎮', turn_mode: 'turns', members: [{ id, book_off: ['lnkbook:' + w3] }, { id: card2.id }] } });
+    await gen({ char_id: wkey, chat_id: kc.id, mode: 'normal', user_message: '石榴', speaker: id });
+    all = allText(lastReq());
+    ok(all.includes('WI_POMEGRANATE') && !all.includes('WI_SECOND_BOOK'), '大世界：連結的世界書可以只關掉其中一本');
+    await j('PUT', `/api/bigworlds/${wid2}`, { data: { name: '星之鎮', turn_mode: 'turns', members: [{ id, book_off: [`lnk:${w3}:${e3.id}`, `lnk:${wid}:${pom.id}`] }, { id: card2.id }] } });
+    ok(JSON.stringify((await j('GET', `/api/bigworlds/${wid2}`)).data.members[0].book_off) === JSON.stringify([`lnk:${w3}:${e3.id}`, `lnk:${wid}:${pom.id}`]), '儲存每本世界書各自的條目開關');
+    await gen({ char_id: wkey, chat_id: kc.id, mode: 'normal', user_message: '石榴', speaker: id });
+    all = allText(lastReq());
+    ok(!all.includes('WI_POMEGRANATE') && !all.includes('WI_SECOND_BOOK') && all.includes('WI_CONST'), '大世界：每本連結的世界書的條目可以個別關掉');
+    // 舊資料 lnk:<條目 id> 只套用在第一本：第二本同 id 的條目不受影響
+    await j('PUT', `/api/bigworlds/${wid2}`, { data: { name: '星之鎮', turn_mode: 'turns', members: [{ id, book_off: ['lnk:' + e3.id] }, { id: card2.id }] } });
+    await gen({ char_id: wkey, chat_id: kc.id, mode: 'normal', user_message: '石榴', speaker: id });
+    all = allText(lastReq());
+    ok(all.includes('WI_SECOND_BOOK'), '舊資料的條目開關只套用在第一本連結的世界書');
+    await j('PUT', `/api/characters/${id}`, { world_ids: [wid] });
+    await j('DELETE', `/api/characters/${id}/chats/${mc.id}`);
+    await j('DELETE', `/api/worlds/${w3}`);
+  }
   await j('PUT', `/api/bigworlds/${wid2}`, { data: { name: '星之鎮', turn_mode: 'turns', members: [{ id: card2.id }], world_ids: [wid] } });
   await gen({ char_id: wkey, chat_id: kc.id, mode: 'normal', user_message: '石榴', speaker: card2.id });
   ok(lastReq().messages.map(m => m.content).join('\n').includes('WI_POMEGRANATE'), '世界專屬：連結全域世界書');
@@ -3688,6 +3725,11 @@ function rawReq(method, url, headers = {}, body) {
         ok(/class: 'wi-place'/.test(ed) && /\.form \.wi-place \.wi-num \{ width: 170px; \}/.test(css) && /depth\.disabled = pos\.value !== 'at_depth'/.test(ed),
           '世界書條目：插入位置、深度、排序、遞迴設定排成一行；深度只在插入聊天紀錄時可以填');
         ok(!/wi-chip/.test(ed + chatJs + css), '舊的橫向條目標籤已經拿掉');
+        const worldJs = read('js/world.js');
+        ok(/worldLinkPicker\(worlds, worldIds,/.test(ed) && /world_ids: worldIds \}/.test(ed) && /worldLinkPicker\(lorebooks, worldIds,/.test(worldJs) && /world_ids: \[\.\.\.worldIds\]/.test(worldJs)
+          && !/world_id\b(?!s)/.test(ed.replace(/world_id(?=s)/g, '') + worldJs.replace(/world_id(?=s)/g, '')), '角色、大世界：連結全域世界書改成一行的標籤選擇器（可以好幾本）');
+        ok(/lnkbook:/.test(worldJs) && /\`lnk:\$\{b\.id\}:\`/.test(worldJs), '大世界：角色連結的每本世界書各自開關，條目用 lnk:<世界書>:<條目>');
+        ok(/class: 'wi-search pick-search'/.test(worldJs) && /'pick-member'\)/.test(worldJs) && /\.crop-box\.pick-box\.pick-member \{ width: min\(680px/.test(css), '大世界加入角色：視窗放大，加上搜尋欄');
       }
       // 世界書與大世界一樣
       const wb = (await j('POST', '/api/worlds', { name: '版本世界書', entries: [] })).data;

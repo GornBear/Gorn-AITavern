@@ -800,6 +800,31 @@ select.lang-sel.custom option:not(.opt-custom) { color: var(--text); }
 .pick-item { display: flex; align-items: center; gap: 10px; justify-content: flex-start; background: transparent; border-color: transparent; text-align: left; padding: 6px 8px; }
 .pick-item:hover { background: var(--panel2); border-color: var(--border); }
 .pick-item .m-av { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; object-position: center 20%; font-size: 14px; }
+/* 大世界「加入角色」：放大、上面有搜尋欄，角色排成兩欄（窄視窗一欄） */
+.crop-box.pick-box.pick-member { width: min(680px, 100%); }
+.pick-body { display: grid; gap: 10px; min-width: 0; }
+.pick-member .pick-list { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: min(65vh, 640px); align-content: start; padding-right: 4px; scrollbar-gutter: stable; }
+.pick-member .pick-item { min-width: 0; padding: 8px 10px; border-color: var(--border); background: var(--panel2); }
+.pick-member .pick-item:hover { border-color: var(--accent); }
+.pick-member .pick-item .m-av { flex: none; width: 44px; height: 44px; }
+.pick-member .pick-item[hidden] { display: none; }
+.pick-text { display: grid; min-width: 0; gap: 2px; }
+.pick-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-tags { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-none { grid-column: 1 / -1; margin: 6px 2px; font-size: 13px; }
+@media (max-width: 560px) { .pick-member .pick-list { grid-template-columns: 1fr; } }
+/* 連結全域世界書（角色編輯、大世界編輯）：一行，已連結的是小標籤（× 取消），右邊的選單加入 */
+.wl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.wl-label { flex: none; color: var(--muted); font-size: 13px; }
+.wl-chips { display: contents; }
+.wl-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border: 1px solid var(--accent); border-radius: 999px; background: var(--panel2); font-size: 13px; max-width: 280px; }
+.wl-chip .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-chip .n { flex: none; font-size: 11.5px; color: var(--muted); }
+.wl-chip.missing { border-color: var(--danger); color: var(--danger); }
+.wl-chip .wl-x { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 14px; line-height: 18px; cursor: pointer; }
+.wl-chip .wl-x:hover { color: #fff; background: var(--danger); }
+.form select.wl-add, select.wl-add { width: auto; max-width: 260px; padding: 3px 8px; font-size: 13px; }
+.wl-note { flex: 1 1 200px; }
 /* 對話頁左側：所有對話／對話／世界 */
 .side-tabs { position: relative; display: flex; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; flex: 1; }
 .side-tabs button { position: relative; z-index: 1; flex: 1; padding: 4px 6px; font-size: 13px; border: none; background: transparent; color: var(--muted); border-radius: 6px; transition: color .2s; }
