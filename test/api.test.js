@@ -3734,6 +3734,11 @@ function rawReq(method, url, headers = {}, body) {
           '大世界世界書分頁：角色名稱欄固定寬度（世界書區塊對齊），條目多欄排列');
         ok(/class: 'mem-core'/.test(chatJs) && /textarea\.mem-core \{ height: max\(240px, calc\(min\(100vh - 32px, 1080px\) - 380px\)\)/.test(css), '核心記憶的內容框填滿記憶視窗的高度');
         ok(/const want = Math\.max\(320,/.test(read('js/core.js')), '左側清單＋右側編輯：最少 320px，1366×768 的小螢幕不會多出外層捲軸');
+        ok(/entriesEditor\(wbook, \{ fill: 'page' \}\)/.test(read('js/world.js')) && /'角色內嵌世界書'\), entriesEditor\(book, \{ fill: 'page' \}\)/.test(ed)
+          && /function entriesEditor\(book, \{ fill = true \} = \{\}\)/.test(ed)
+          && /o\.fill === 'page'\s*\? body\.clientHeight - stuck - 8 - below - padB/.test(core) && /ss\.position === 'sticky'/.test(core)
+          && /if \(o\.fill === 'page'\) el\.addEventListener\('wheel'/.test(core),
+          '大世界與角色編輯的世界書：整頁高、外層捲動（往下捲先把上方內容捲走），捲到底時貼齊分頁列下方，搜尋欄與條目都看得到');
         ok(!/wi-chip/.test(ed + chatJs + css), '舊的橫向條目標籤已經拿掉');
         const worldJs = read('js/world.js');
         ok(/worldLinkPicker\(worlds, worldIds,/.test(ed) && /world_ids: worldIds \}/.test(ed) && /worldLinkPicker\(lorebooks, worldIds,/.test(worldJs) && /world_ids: \[\.\.\.worldIds\]/.test(worldJs)

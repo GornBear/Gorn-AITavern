@@ -329,7 +329,8 @@ async function openBigWorldEditor(id, { back } = {}) {
   const bookPane = h('div', { class: 'form' },
     memberBooks,
     worldLinkPicker(lorebooks, worldIds, { label: '世界專屬：連結全域世界書', note: lorebooks.length ? '這個世界裡所有角色都會用到' : '還沒有世界書，可以在首頁右上的「世界書」建立或匯入' }),
-    h('fieldset', {}, h('legend', {}, '世界專屬：內嵌在世界卡裡的世界書'), entriesEditor(wbook)));
+    h('fieldset', {}, h('legend', {}, '世界專屬：內嵌在世界卡裡的世界書'), entriesEditor(wbook, { fill: 'page' })));
+  // 上方角色卡的世界書很多時，世界專屬的編輯器還是有整頁高：整個視窗往下捲就能看到完整的條目清單
   const renderPanel = () => {
     memberPanel.innerHTML = '';
     const m = d.members.find(x => x.id === selected);

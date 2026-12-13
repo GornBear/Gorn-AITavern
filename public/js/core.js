@@ -428,6 +428,8 @@ function tabsUI(tabs, start = 0, onShow) {
  *   empty             沒有項目時右邊顯示的文字
  *   onChange()        新增、刪除、換順序之後呼叫
  *   fill              true：放在視窗（.modal-body）裡時，高度填滿視窗剩下的空間（左右兩邊各自捲動）
+ *                     'page'：高度等於視窗看得到的整個高度（扣掉固定的分頁列）；整個視窗往下捲，
+ *                             捲到底時上方的內容捲走，編輯器貼齊分頁列下方，左右兩邊完整顯示（搜尋欄、條目不會被捲出畫面）
  * 回傳 { el, select(i), render(), paintItem(e), selected() }
  */
 function sideListEditor(o) {
@@ -610,11 +612,30 @@ function sideListEditor(o) {
       const wrap = body.firstElementChild, cs = getComputedStyle(body);
       // 清單下面還有的東西（外框的內距、token 數…）也要留位置
       const below = wrap ? Math.max(0, wrap.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) : 0;
-      const want = Math.max(320, Math.floor(body.clientHeight - top - below - (parseFloat(cs.paddingBottom) || 0)));
+      const padB = parseFloat(cs.paddingBottom) || 0;
+      // 整頁高：捲到底時，編輯器的頂端剛好貼在固定的分頁列（position: sticky）下面，搜尋欄和條目都看得到
+      let stuck = 0;
+      if (o.fill === 'page') for (const s of body.querySelectorAll('.tabs')) {
+        const ss = getComputedStyle(s);
+        // 黏住時的位置＝視窗內距的上緣＋top（.modal-body .tabs 是 top: -16px）
+        if (ss.position === 'sticky' && s.offsetParent) stuck = Math.max(stuck, (parseFloat(cs.paddingTop) || 0) + (parseFloat(ss.top) || 0) + s.getBoundingClientRect().height);
+      }
+      const want = Math.max(320, Math.floor(o.fill === 'page'
+        ? body.clientHeight - stuck - 8 - below - padB
+        : body.clientHeight - top - below - padB));
       if (Math.abs((parseFloat(el.style.height) || 0) - want) > 1) el.style.height = want + 'px';
     };
     const ro = new ResizeObserver(fit);
     ro.observe(el);
+    // 整頁高：往下捲時先捲外層，把上方的內容捲走、整個編輯器露出來之後，才捲左右兩邊的內容；
+    // 往上捲時照一般方式（裡面捲到頂才換外層捲）
+    if (o.fill === 'page') el.addEventListener('wheel', ev => {
+      if (ev.deltaY <= 0 || ev.ctrlKey || !body) return;
+      const rest = body.scrollHeight - body.clientHeight - body.scrollTop;
+      if (rest <= 1) return;
+      ev.preventDefault();
+      body.scrollTop += Math.min(rest, ev.deltaMode === 1 ? ev.deltaY * 40 : ev.deltaY);
+    }, { passive: false });
   }
 
   select(0, false);

@@ -10,7 +10,8 @@ const wiBadges = e => [
   ...(e.constant ? [h('span', { class: 'badge on' }, '常駐')] : []),
   h('span', { class: 'badge' }, { before_char: '角色前', after_char: '角色後', at_depth: `深度 ${e.depth}` }[e.position] || '角色前'),
 ];
-function entriesEditor(book) {
+// fill：見 sideListEditor（大世界的世界書分頁上方內容多，用 'page'：整頁高、外層捲動）
+function entriesEditor(book, { fill = true } = {}) {
   book.entries = book.entries || [];
   const wrap = h('div', { class: 'form' });
   // Token 預算：最少 WI_MIN_BUDGET（舊資料、匯入的世界書低於下限時，伺服器也照下限計算）
@@ -27,7 +28,7 @@ function entriesEditor(book) {
     copy: e => ({ ...structuredClone(e), id: Date.now() }),
     confirmDelete: e => askConfirm(`刪除條目「${wiTitle(e)}」？`),
     empty: '沒有條目。按左下角的「＋ 新增條目」開始。',
-    fill: true,
+    fill,
     editor: e => entryEl(e),
   });
 
@@ -856,7 +857,7 @@ async function openCharEditor(ch, { back } = {}) {
     ['表情圖', exprEd.el],
     ['世界書', h('div', { class: 'form' },
       worldLinkPicker(worlds, worldIds, { note: '只對這個角色生效，和下方的內嵌世界書一起使用' }),
-      h('fieldset', {}, h('legend', {}, '角色內嵌世界書'), entriesEditor(book)))],
+      h('fieldset', {}, h('legend', {}, '角色內嵌世界書'), entriesEditor(book, { fill: 'page' })))], // 和大世界的世界書分頁一樣：整頁高、外層捲動
   ];
   f.tags.value = (d.tags || []).join(', ');
   renderGreets();
