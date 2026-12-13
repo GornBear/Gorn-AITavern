@@ -526,7 +526,8 @@ async function openBigWorldEditor(id, { back } = {}) {
       h('p', { class: 'muted small-note' }, '輪流發言一律由「導演」先判斷誰在場，再決定這一輪由誰、依什麼順序、帶著什麼意圖發言，每個角色只看得到自己那一行（每輪多呼叫一次 AI）。導演不安排旁白（只有沒有任何角色在場時，才由旁白描寫場景）；需要時可以在對話頁輸入框上方點「旁白」，讓旁白描寫或統整場景。每多一位角色接話就多呼叫一次 AI。對話頁輸入框上方的頭像可以直接指定誰說話；生成中點別人的頭像＝讓他插話。'));
     const sync = () => (turnOpts.hidden = mode.value !== 'turns');
     mode.onchange = sync; sync();
-    return h('div', { class: 'form' }, h('label', {}, h('span', {}, '發言模式'), mode), turnOpts);
+    // 這一頁欄位少：限制寬度，選單、數字欄位和說明文字不會被拉到整個視窗那麼寬
+    return h('div', { class: 'form turn-pane' }, h('label', {}, h('span', {}, '發言模式'), mode), turnOpts);
   }
 
   // ---------- 整理角色卡規則：請 AI 把共用的扮演規則移到這頁的「規則與文風」，角色只保留自己的 ----------

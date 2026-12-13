@@ -689,7 +689,7 @@ async function openMemory({ back } = {}) {
   const charId = state.char.id, chatId = state.chatId;
   const chat = await api('GET', `/api/characters/${charId}/chats/${chatId}`);
   const s = state.settings || (await api('GET', '/api/settings')).settings;
-  const ta = h('textarea', { rows: 16, value: chat.memory || '', placeholder: '這裡記錄這段對話的劇情摘要與重點，會放進提示詞裡讓 AI 記住。\n可以自己寫，也可以按下方「AI 整理新訊息」讓 AI 幫你整理。' });
+  const ta = h('textarea', { rows: 16, class: 'mem-core', value: chat.memory || '', placeholder: '這裡記錄這段對話的劇情摘要與重點，會放進提示詞裡讓 AI 記住。\n可以自己寫，也可以按下方「AI 整理新訊息」讓 AI 幫你整理。' });
   const tok = h('div', { class: 'tok' });
   const info = h('div', { class: 'muted mem-info' });
   const updInfo = c => {

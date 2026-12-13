@@ -594,7 +594,7 @@ function sideListEditor(o) {
   }
   search?.addEventListener('input', () => { query = search.value.trim().toLowerCase(); renderList(); keepInView(); });
 
-  // ---- 高度填滿視窗剩下的空間：視窗大小、上方的內容（例如展開說明）改變時重新計算；最少 420px，不夠時整個視窗捲動 ----
+  // ---- 高度填滿視窗剩下的空間：視窗大小、上方的內容（例如展開說明）改變時重新計算；最少 320px（1366×768 的小螢幕也放得下），不夠時整個視窗捲動 ----
   if (o.fill) {
     let body = null, bodyRO = null, seen = false;
     const fit = () => {
@@ -610,7 +610,7 @@ function sideListEditor(o) {
       const wrap = body.firstElementChild, cs = getComputedStyle(body);
       // 清單下面還有的東西（外框的內距、token 數…）也要留位置
       const below = wrap ? Math.max(0, wrap.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) : 0;
-      const want = Math.max(420, Math.floor(body.clientHeight - top - below - (parseFloat(cs.paddingBottom) || 0)));
+      const want = Math.max(320, Math.floor(body.clientHeight - top - below - (parseFloat(cs.paddingBottom) || 0)));
       if (Math.abs((parseFloat(el.style.height) || 0) - want) > 1) el.style.height = want + 'px';
     };
     const ro = new ResizeObserver(fit);

@@ -3724,6 +3724,16 @@ function rawReq(method, url, headers = {}, body) {
           && /function archiveEditor[\s\S]*?sideListEditor\(\{[\s\S]*?search: '搜尋記憶庫/.test(chatJs), '世界書條目、預設狀態、記憶庫都用左側清單＋右側編輯');
         ok(/class: 'wi-place'/.test(ed) && /\.form \.wi-place \.wi-num \{ width: 170px; \}/.test(css) && /depth\.disabled = pos\.value !== 'at_depth'/.test(ed),
           '世界書條目：插入位置、深度、排序、遞迴設定排成一行；深度只在插入聊天紀錄時可以填');
+        ok(/head: h\('div', \{ class: 'wi-head' \},[\s\S]*?'名稱／備註'[\s\S]*?class: 'wi-switches'[\s\S]*?'觸發方式'\), modeSwitch\),\s*enSwitch\)\)/.test(ed)
+          && /\.wi-head \{[^}]*flex-wrap: wrap/.test(css) && !/mode-row/.test(ed),
+          '世界書條目：名稱／備註、觸發方式、停用／啟用在同一行（按鈕在最右邊），視窗窄時切換鈕自動換行');
+        ok(/class: 'row check-row' \},\s*h\('label', \{ class: 'check' \}, bind\(h\('input', \{ type: 'checkbox', checked: e\.selective/.test(ed)
+          && /\.form \.row\.check-row \{ display: flex;/.test(css), '世界書條目：選擇性、區分大小寫兩個勾選框靠左排在一起');
+        ok(/class: 'form turn-pane'/.test(read('js/world.js')) && /\.turn-pane \{ max-width: 860px; \}/.test(css), '大世界發言分頁：限制寬度，選單和數字欄位不會拉滿整個視窗');
+        ok(/\.book-who \{[^}]*width: 180px; flex: none/.test(css) && /\.book-entries \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(280px, 1fr\)\)/.test(css),
+          '大世界世界書分頁：角色名稱欄固定寬度（世界書區塊對齊），條目多欄排列');
+        ok(/class: 'mem-core'/.test(chatJs) && /textarea\.mem-core \{ height: max\(240px, calc\(min\(100vh - 32px, 1080px\) - 380px\)\)/.test(css), '核心記憶的內容框填滿記憶視窗的高度');
+        ok(/const want = Math\.max\(320,/.test(read('js/core.js')), '左側清單＋右側編輯：最少 320px，1366×768 的小螢幕不會多出外層捲軸');
         ok(!/wi-chip/.test(ed + chatJs + css), '舊的橫向條目標籤已經拿掉');
         const worldJs = read('js/world.js');
         ok(/worldLinkPicker\(worlds, worldIds,/.test(ed) && /world_ids: worldIds \}/.test(ed) && /worldLinkPicker\(lorebooks, worldIds,/.test(worldJs) && /world_ids: \[\.\.\.worldIds\]/.test(worldJs)

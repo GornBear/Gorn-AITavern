@@ -62,7 +62,7 @@ function entriesEditor(book) {
         h('span', { class: 'muted small-note' }, '只要訊息裡「包含」這段文字就算命中（「科幻」也會命中「科幻小說」），英文預設不分大小寫。'
           + '進階：用斜線包起來就是正規表示式，例如 /奇幻|魔法/ 或 /^sci-?fi/i（結尾的 i＝不分大小寫）；正規表示式裡不能有逗號。')),
       h('label', {}, h('span', {}, '次要關鍵字（需勾選下方的「選擇性」才生效：主、次關鍵字都要命中）'), bind(h('input', { type: 'text', value: (e.secondary_keys || []).join(', ') }), 'secondary_keys', toList)),
-      h('div', { class: 'row' },
+      h('div', { class: 'row check-row' },
         h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: e.selective }), 'selective'), '選擇性'),
         h('label', { class: 'check' }, bind(h('input', { type: 'checkbox', checked: e.case_sensitive }), 'case_sensitive'), '區分大小寫')));
     const constNote = h('p', { class: 'muted small-note' }, '常駐：每次對話都會插入這個條目，不需要關鍵字，也不受 Token 預算限制。'
@@ -119,11 +119,15 @@ function entriesEditor(book) {
     syncEnabled();
     entryRO.observe(enSwitch);
     return {
-      // 名稱放在右上角，和複製、上移、下移、刪除同一行
-      head: h('label', {}, h('span', {}, '名稱／備註'), bind(h('input', { type: 'text', value: e.comment }), 'comment')),
+      // 最上面一行：名稱／備註、觸發方式、停用／啟用，複製、上移、下移、刪除接在最右邊（由 sideListEditor 放）
+      // 視窗窄時兩個切換鈕自動換到下一行，名稱欄位不會被擠得太小
+      head: h('div', { class: 'wi-head' },
+        h('label', { class: 'wi-name' }, h('span', {}, '名稱／備註'), bind(h('input', { type: 'text', value: e.comment }), 'comment')),
+        h('div', { class: 'wi-switches' },
+          h('div', { class: 'mode-line' }, h('span', {}, '觸發方式'), modeSwitch),
+          enSwitch)),
       dispose: () => { entryRO.disconnect(); paintCurTok = () => {}; },
       body: h('div', { class: 'entry-body form' },
-        h('div', { class: 'mode-line' }, h('span', {}, '觸發方式'), h('div', { class: 'mode-row' }, modeSwitch, enSwitch)),
         keyBox, constNote,
         h('label', {}, h('span', {}, '內容'), content, tok),
         // 插入位置、深度、排序和遞迴設定排成一行：數字欄位只要夠放數字的寬度，視窗窄時自動換行

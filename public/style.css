@@ -639,6 +639,8 @@ q { quotes: none; }
 .modal-foot .left { margin-right: auto; display: flex; gap: 8px; flex-wrap: wrap; flex: 1 1 0; min-width: 0; }
 .modal-foot .right { display: flex; gap: 8px; flex: none; margin-left: auto; }
 /* 記憶視窗：整理記憶的按鈕單獨一列，放在返回、取消、儲存的上面 */
+/* 核心記憶的內容框：填滿記憶視窗剩下的高度（視窗高度 min(100vh - 32px, 1080px) 減掉上下其他內容約 380px） */
+.modal-box.xl textarea.mem-core { height: max(240px, calc(min(100vh - 32px, 1080px) - 380px)); }
 .modal-foot .mem-tools { flex: 1 0 100%; display: flex; gap: 8px; flex-wrap: wrap; padding-bottom: 10px; margin-bottom: 2px; border-bottom: 1px dashed var(--border); }
 
 .form { display: grid; gap: 12px; }
@@ -647,6 +649,8 @@ q { quotes: none; }
 .form .field-title { color: var(--text); font-size: 13px; margin-bottom: -4px; } /* 一組欄位共用的標題（下面的欄位各自只寫短名稱） */
 .form .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 12px; }
 .form .row > * { min-width: 0; }
+/* 只有勾選框的一行：靠左排在一起，不要平均分散到整行 */
+.form .row.check-row { display: flex; flex-wrap: wrap; gap: 8px 28px; }
 .form .check { display: flex; align-items: center; gap: 8px; }
 .form .check input { width: auto; }
 .form .aux-checks { display: grid; gap: 8px; } /* 設定 → API 設定 → 輔助模型的勾選框 */
@@ -686,9 +690,13 @@ q { quotes: none; }
 .mode-switch:hover { border-color: var(--accent); }
 /* 世界書條目裡的分組標題（遞迴設定）：和其他欄位名稱（插入位置、深度…）同樣的顏色與大小 */
 .entry-body .field-title { color: var(--muted); font-size: 13px; }
-/* 觸發方式那一行：左邊觸發方式、右邊停用／啟用 */
-.mode-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.enable-switch { position: relative; margin-left: auto; display: inline-flex; border: 1px solid var(--border); border-radius: 999px; padding: 3px; gap: 3px; background: var(--panel2); cursor: pointer; }
+/* 世界書條目最上面一行：名稱／備註、觸發方式、停用／啟用（右邊再接複製、上移、下移、刪除）
+   名稱欄位至少 260px，放不下時兩個切換鈕一起換到下一行 */
+.wi-head { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px 16px; }
+.wi-head > .wi-name { flex: 1 1 260px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 14px; min-width: 0; }
+.wi-head > .wi-name > span { color: var(--muted); font-size: 13px; }
+.wi-switches { flex: none; display: flex; align-items: flex-end; gap: 12px; }
+.enable-switch { position: relative; display: inline-flex; border: 1px solid var(--border); border-radius: 999px; padding: 3px; gap: 3px; background: var(--panel2); cursor: pointer; }
 .enable-switch > span[data-v] { position: relative; z-index: 1; border-radius: 999px; padding: 5px 14px; color: var(--muted); pointer-events: none; }
 .enable-switch > span[data-v].on { color: #fff; font-weight: 600; }
 /* 滑動的色塊：位置和觸發方式按鈕一樣用滑動；點下時先換顏色再滑過去（由程式切換 is-off） */
@@ -783,12 +791,18 @@ select.lang-sel.custom option:not(.opt-custom) { color: var(--text); }
 /* 世界設定 → 世界書：各成員帶來的世界書 */
 .book-member { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; border-bottom: 1px dashed var(--border); flex-wrap: wrap; }
 .book-member:last-of-type { border-bottom: none; }
-.book-who { display: flex; align-items: center; gap: 8px; min-width: 120px; }
+.turn-pane { max-width: 860px; }
+/* 角色名稱欄固定寬度（名字太長時省略），右邊的世界書區塊才會對齊 */
+.book-who { display: flex; align-items: center; gap: 8px; width: 180px; flex: none; min-width: 0; }
+.book-who b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .book-member .m-av { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; object-position: center 20%; font-size: 13px; }
 .book-opts { display: grid; gap: 10px; flex: 1; min-width: 240px; }
 .book-block { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--bg); }
 .book-head { gap: 8px; }
-.book-entries { display: grid; gap: 2px; margin: 4px 0 0 24px; }
+/* 條目多欄排列：視窗寬時一行放好幾個，條目多也不會拉得很長 */
+.book-entries { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 2px 16px; margin: 4px 0 0 24px; }
+.book-entry { min-width: 0; }
+.book-entry > span:first-of-type { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .book-entries.off { opacity: .4; pointer-events: none; }
 .book-entry { font-size: 13px; gap: 8px; }
 .book-entry .ek { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
