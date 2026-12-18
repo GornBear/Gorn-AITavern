@@ -111,6 +111,53 @@ const HTML_ATTRS = { '*': ['title', 'style', 'align'], details: ['open'], td: ['
 const CSS_OK = /^(color|background(-color)?|font(-weight|-style|-size|-family|-variant)?|text-(align|decoration|shadow|transform|indent)|letter-spacing|line-height|border(-[a-z]+)*|padding(-[a-z]+)?|margin(-[a-z]+)?|opacity|white-space|vertical-align|width|max-width|min-width|display|list-style(-type)?)$/;
 const BLOCK = new Set('details summary p hr div blockquote ul ol li dl dt dd h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr th td caption pre center figure figcaption'.split(' '));
 
+// ---- 樣式數值檢查開始（純字串函式，測試會單獨載入這一段） ----
+// 卡片與 AI 回覆的 HTML 可以排版，但不能用超大的數值撐破畫面，也不能用負數把內容疊到別的訊息上
+const CSS_FUNC_BAD = /\b(calc|clamp|min|max|var|env|attr)\s*\(/i; // 這些函式能算出任何數值，繞過下面的檢查
+const CSS_VIEWPORT = /\d\s*(?:[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max))\b/i; // 以視窗為單位：不管泡泡多寬都照整個視窗算
+// 換算成 px 來比較（em、rem 以 16px 估算）；不在這裡的單位一律不接受
+const CSS_PX = { px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, em: 16, rem: 16, lh: 16, rlh: 16, ex: 8, ch: 8 };
+const CSS_SPACE_MAX = 100; // 外距、內距、外框、字距、縮排、文字陰影：最多 100px（百分比最多 50%）
+const CSS_FONT_MAX = 48; // 字級最多 48px；em 和 % 會一層一層相乘，另外限制在 1.5em／150%（rem 以根元素為準、不會相乘，最多 3rem）
+/** 一個長度（數字＋單位）合不合理：kind＝'font'／'line'／'space' */
+function cssLenOk(kind, x, unit) {
+  if (kind === 'font') {
+    if (unit === '%') return x <= 150;
+    if (unit === 'em' || unit === 'lh') return x <= 1.5;
+    if (unit === 'rem' || unit === 'rlh') return x <= 3;
+    return unit in CSS_PX && x * CSS_PX[unit] <= CSS_FONT_MAX;
+  }
+  if (unit === '%') return x <= (kind === 'line' ? 300 : 50);
+  return unit in CSS_PX && x * CSS_PX[unit] <= CSS_SPACE_MAX;
+}
+/** 一條樣式的數值合不合理（prop 已經是小寫、在白名單裡的屬性） */
+function cssValueOk(prop, val) {
+  if (CSS_FUNC_BAD.test(val) || CSS_VIEWPORT.test(val)) return false;
+  const kind = prop === 'font' || prop === 'font-size' ? 'font' : prop === 'line-height' ? 'line'
+    : /^(margin|padding|border|letter-spacing|text-indent|text-shadow)/.test(prop) ? 'space' : '';
+  if (!kind) return true; // 寬度交給畫面的 CSS 限制（.mtext 的 max-width），顏色、粗細等沒有大小問題
+  // 只看數值：引號裡的字型名稱、顏色（#abc、rgb() 這類）裡的數字不算
+  let v = val.replace(/(["'])[\s\S]*?\1/g, ' ').replace(/#[0-9a-f]+/gi, ' ')
+    .replace(/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\([^)]*\)/gi, ' ');
+  // font 簡寫的行高（「16px/1.5」斜線後面那個）照行高的規則檢查
+  if (prop === 'font') {
+    const k = v.indexOf('/');
+    if (k >= 0) {
+      const [lh, ...rest] = v.slice(k + 1).trim().split(/\s+/);
+      if (!cssValueOk('line-height', lh)) return false;
+      v = v.slice(0, k) + ' ' + rest.join(' ');
+    }
+  }
+  for (const [, neg, n, u] of v.matchAll(/(-?)(\d*\.?\d+)([a-z%]*)/gi)) {
+    const x = Number(n), unit = u.toLowerCase();
+    if (neg && x && prop !== 'text-shadow') return false; // 負數：把內容拉到泡泡外面、疊到別的訊息上（文字陰影的位移可以是負的）
+    if (!unit) { if (kind === 'line' && x > 3) return false; continue; } // 沒有單位：font 的粗細（600）、行高的倍數
+    if (!cssLenOk(kind, x, unit)) return false;
+  }
+  return true;
+}
+// ---- 樣式數值檢查結束 ----
+
 function cleanStyle(v) {
   return String(v).split(';').map(d => {
     const i = d.indexOf(':'); if (i < 0) return '';
@@ -120,6 +167,7 @@ function cleanStyle(v) {
     if (!CSS_OK.test(prop) || /^(border-image|list-style-image)/.test(prop)
       || /url\s*\(|image-set|cross-fade|\bimage\s*\(|element\s*\(|https?:|\/\/|expression|javascript:|@import|\\/i.test(val)) return '';
     if (prop === 'display' && !/^(block|inline|inline-block|none|flex|grid)$/i.test(val)) return '';
+    if (!cssValueOk(prop, val)) return ''; // 超大的數值、負數、calc() 這類函式、以視窗為單位
     return `${prop}: ${val}`;
   }).filter(Boolean).join('; ');
 }
@@ -401,8 +449,8 @@ function tabsUI(tabs, start = 0, onShow) {
     panes.forEach((p, j) => (p.hidden = j !== i));
     btns.forEach((b, j) => b.classList.toggle('active', j === i));
     place(!!user);
-    // 視窗裡切換分頁：捲回最上方。分頁列固定在上方，不捲回來的話新分頁會沿用上一頁捲到的位置，從中間開始顯示
-    if (user) { const sc = bar.closest('.modal-body'); if (sc) sc.scrollTop = 0; }
+    // 視窗裡、設定頁切換分頁：捲回最上方。分頁列固定在上方，不捲回來的話新分頁會沿用上一頁捲到的位置，從中間開始顯示
+    if (user) { const sc = bar.closest('.modal-body') || bar.closest('#settingsView')?.querySelector('.settings-main'); if (sc) sc.scrollTop = 0; }
     // 內容淡入（點分頁切換時才有；開啟視窗時直接顯示）
     if (user && motionOn() && panes[i]?.animate)
       panes[i].animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 160, easing: 'ease-out' });
@@ -1259,6 +1307,35 @@ async function openDataFolder() {
 const dataFolderBtn = (label = '開啟 userdata 資料夾') => (state.local
   ? h('div', { class: 'prof-row' }, h('button', { type: 'button', title: '用檔案總管開啟玩家資料夾：角色卡、對話、設定、備份與金鑰都在裡面', onclick: openDataFolder }, ic('folder-open', label)))
   : null);
+
+// ===================== 寫作（回覆長度、對白比例；選項表由 GET /api/settings 的 writing 帶來，見 lib/writing.js） =====================
+/** 回覆長度選項的文字，例如「中（約 700 字／400 words）」 */
+const lengthLabel = (k, row = state.writing?.lengths?.[k]) => (row ? `${row.label}（約 ${row.zh} 字／${row.en} words）` : k);
+/**
+ * 回覆長度需要的回應 tokens 和最大回應 tokens 比較：不夠時回傳提醒文字，夠用回傳 ''。
+ * 思考也會佔用最大回應 tokens，但各家的思考設定不一樣、很難判斷這次會不會思考，所以不到兩倍時只提醒「使用思考時可能不夠」
+ */
+function lengthTokenWarn(len, lang, maxTokens) {
+  const row = state.writing?.lengths?.[len];
+  if (!row || !(maxTokens > 0)) return '';
+  const need = lang === 'en' ? row.tokens_en : row.tokens_zh;
+  const up = n => Math.ceil(n / 1024) * 1024;
+  if (maxTokens < need) return `⚠ 回覆長度「${row.label}」大約需要 ${need} tokens，但最大回應 tokens 只有 ${maxTokens}，回覆會寫不完而被截斷。建議調到 ${up(need * 2)} 以上（思考也會佔用最大回應 tokens）。`;
+  if (maxTokens < need * 2) return `回覆長度「${row.label}」大約需要 ${need} tokens。使用會思考的模型時，思考也會佔用最大回應 tokens（目前 ${maxTokens}），可能不夠；回覆常被截斷時，調到 ${up(need * 2)} 以上。`;
+  return '';
+}
+/** 提示詞預覽：這次的寫作規則與提醒（info.writing）；length_own／dialogue_own＝這段對話自己指定的（對話設定） */
+function writingSummary(w) {
+  if (!w) return '';
+  const parts = [];
+  const own = '（這段對話指定）';
+  if (w.length) parts.push(`回覆長度約 ${w.length} ${w.unit}${w.length_own ? own : ''}` + (w.last_length != null ? `（上一則約 ${w.last_length} ${w.unit}${w.length_hint ? '，這次會提醒' : ''}）` : ''));
+  else if (w.length_own) parts.push('回覆長度：這段對話不指定');
+  if (w.dialogue) parts.push(`對白比例：${state.writing?.dialogue?.[w.dialogue] || w.dialogue}${w.dialogue_own ? own : ''}` + (w.last_ratio != null ? `（上一則約 ${Math.round(w.last_ratio * 100)}%${w.ratio_hint ? '，這次會加碼提醒' : ''}）` : ''));
+  else if (w.dialogue_own) parts.push('對白比例：這段對話不指定');
+  if (w.style) parts.push('文風範例');
+  return parts.length ? '寫作：' + parts.join('｜') : '';
+}
 
 // ===================== 外觀（動畫、背景、主題色、字級） =====================
 const APPEARANCE_DEFAULT = { motion: 'on', background: 'stars', bg_dim: 0.55, accent: '', font_size: 15 };

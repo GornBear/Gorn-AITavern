@@ -11,7 +11,8 @@ const PROFILE_FIELDS = ['provider', 'openai', 'gemini', 'anthropic', 'max_tokens
   'retry_max', 'director_history'];
 
 async function openSettings() {
-  const { settings: s, keys, version, languages = {} } = await api('GET', '/api/settings');
+  const { settings: s, keys, version, languages = {}, writing = null } = await api('GET', '/api/settings');
+  if (writing) state.writing = writing;
   state.worlds = await api('GET', '/api/worlds');
   const prof = await api('GET', '/api/profiles');
   const f = {};
@@ -192,6 +193,58 @@ async function openSettings() {
     if (!custom) langNote.value = languages[langSel.value] || '';
     langSel.classList.toggle('custom', custom);
   };
+  // 寫作：回覆長度、對白比例、文風範例（lib/writing.js）
+  const W = state.writing || { lengths: {}, dialogue: {}, style_max: 1500 };
+  f.reply_length = h('select', {}, h('option', { value: '' }, '不指定'),
+    Object.keys(W.lengths).map(k => h('option', { value: k }, lengthLabel(k))));
+  f.reply_length.value = Object.hasOwn(W.lengths, s.reply_length) ? s.reply_length : '';
+  f.dialogue_ratio = h('select', {}, h('option', { value: '' }, '不指定'),
+    Object.entries(W.dialogue).map(([k, t]) => h('option', { value: k }, t)));
+  f.dialogue_ratio.value = Object.hasOwn(W.dialogue, s.dialogue_ratio) ? s.dialogue_ratio : '';
+  f.style_sample = h('textarea', { rows: 6, maxlength: W.style_max, value: s.style_sample || '', placeholder: '貼一段喜歡的文字（兩三百字以上）；留空＝不使用' });
+  const styleCount = h('span', { class: 'muted small-note' });
+  const showStyleCount = () => { styleCount.textContent = `${f.style_sample.value.length}／${W.style_max} 字`; };
+  f.style_sample.addEventListener('input', showStyleCount);
+  showStyleCount();
+  // 詞彙替換：邊打字邊檢查（不能用的行列出來；照樣可以儲存，那幾行不套用）
+  f.text_replacements = h('textarea', { rows: 6, maxlength: W.replace_max || 20000, spellcheck: false, value: s.text_replacements || '',
+    placeholder: '每行一條，例如：\n眼中閃過一絲 → 眼裡透出\n嘴角勾起|唇角上揚 → 笑了笑\n不禁 →\n/(他|她)輕笑了一聲/ → $1笑了' });
+  const replaceInfo = h('div', { class: 'replace-info' });
+  let replaceTimer = null;
+  const checkReplace = () => {
+    clearTimeout(replaceTimer);
+    replaceTimer = setTimeout(async () => {
+      const text = f.text_replacements.value;
+      let r;
+      try { r = await api('POST', '/api/writing/check-replacements', { text }); } catch { return; }
+      if (f.text_replacements.value !== text) return; // 等的時候又改了：以下一次的結果為準
+      replaceInfo.replaceChildren(...(r.errors.length
+        ? [h('p', { class: 'note-warn' }, `⚠ 有 ${r.errors.length} 行不能用（不會套用，其他 ${r.count} 條照常）：`),
+          h('ul', { class: 'replace-errs' }, r.errors.map(e => h('li', {}, `第 ${e.line} 行「${e.text}」：${e.reason}`)))]
+        : r.count ? [h('p', { class: 'muted small-note' }, `共 ${r.count} 條規則`)] : []));
+    }, 400);
+  };
+  f.text_replacements.addEventListener('input', checkReplace);
+  checkReplace();
+  // 重複寫法偵測器（對話設定）按過「忽略」的片語：可以清除，之後又會列出來
+  const ignoreRow = h('div', { class: 'btns' });
+  const showIgnore = list => {
+    const n = (list || []).length;
+    ignoreRow.replaceChildren(...[h('span', { class: 'muted small-note' }, n ? `對話設定的「重複的寫法」忽略了 ${n} 個片語` : '對話設定的「重複的寫法」目前沒有忽略的片語'),
+      n ? h('button', { type: 'button', class: 'small', title: list.join('、'), onclick: async () => {
+        if (!await askConfirm(`清除忽略清單？這 ${n} 個片語之後又會出現在「重複的寫法」裡：\n${list.slice(0, 30).join('、')}${n > 30 ? '…' : ''}`)) return;
+        try { const r = await api('PUT', '/api/settings', { repeat_ignore: [] }); state.settings = { ...state.settings, repeat_ignore: r.settings.repeat_ignore }; showIgnore(r.settings.repeat_ignore); toast('已清除忽略清單'); } catch (e) { fail(e); }
+      } }, '清除忽略清單') : null].filter(Boolean));
+  };
+  showIgnore(s.repeat_ignore);
+  const lenWarn = h('p', { class: 'note-warn' });
+  /** 最大回應 tokens（API 設定頁）不夠寫選的長度時提醒；兩頁的欄位改了都會更新 */
+  const showLenWarn = () => {
+    const t = lengthTokenWarn(f.reply_length.value, langSel.value, +f.max_tokens?.value || s.max_tokens);
+    lenWarn.textContent = t; lenWarn.hidden = !t;
+  };
+  f.reply_length.addEventListener('change', showLenWarn);
+  langSel.addEventListener('change', showLenWarn);
   langNote.addEventListener('input', () => {
     // 改回和某個語言的預設文字一模一樣：當成選了那個語言
     const same = LANG_OPTS.find(([v]) => languages[v] === langNote.value);
@@ -326,7 +379,11 @@ async function openSettings() {
   const BK_KIND = { manual: '手動', restore: '還原前' };
   async function renderBackups() {
     const st = await api('GET', '/api/backups');
-    bkInfo.textContent = `目前有 ${st.items.length} 份備份，共佔用 ${fmtSize(st.total_size)}（其中圖片 ${fmtSize(st.images_size)}：同一張圖只存一次，多份備份共用，所以角色變多時也不會成倍增加）。`;
+    // images_shared：和角色資料夾裡的圖片共用同一份資料（硬連結）的部分，不另外佔空間
+    const shared = st.images_shared || 0;
+    bkInfo.textContent = `目前有 ${st.items.length} 份備份，實際佔用 ${fmtSize(st.total_size)}。` + (shared
+      ? `備份裡的圖片（${fmtSize(st.images_size)}）有 ${fmtSize(shared)} 直接和目前的圖片共用同一份磁碟空間，不另外佔用；檔案總管顯示資料夾大小時會把它們算兩次，所以看起來比較大。`
+      : `其中圖片 ${fmtSize(st.images_size)}：同一張圖只存一次，多份備份共用，所以角色變多時也不會成倍增加。`);
     bkList.innerHTML = '';
     if (!st.items.length) bkList.append(h('p', { class: 'muted' }, '還沒有備份。'));
     for (const b of st.items) {
@@ -337,7 +394,16 @@ async function openSettings() {
           h('div', { class: 'sub' }, `${fmtSize(b.size)}（文字資料）`)),
         h('button', { type: 'button', class: 'small', title: '把資料換成這份備份的內容（目前的資料會先自動備份）', onclick: async () => {
           if (!await askConfirm(`還原到 ${new Date(b.created).toLocaleString('zh-TW', { hour12: false })} 的備份？\n目前的資料會先自動備份一份，再換成這份備份的內容（API 金鑰不受影響）。`)) return;
-          try { await api('POST', `/api/backups/${b.name}/restore`); toast('已還原，重新載入中…'); setTimeout(() => location.reload(), 600); } catch (e) { fail(e); }
+          try {
+            const r = await api('POST', `/api/backups/${b.name}/restore`);
+            // 備份裡的圖片和原檔共用同一份資料：備份之後用其他程式直接覆蓋了原檔，備份裡的也跟著變了
+            const changed = r.images_changed || [];
+            if (changed.length) {
+              const list = changed.slice(0, 8).map(p => '・' + p).join('\n') + (changed.length > 8 ? `\n…等 ${changed.length} 張` : '');
+              await askConfirm(`已還原。不過有 ${changed.length} 張圖片在這份備份建立之後，被其他程式直接修改過原檔，備份裡的也跟著變了，這些圖片還原成修改後的樣子：\n\n${list}\n\n之後要修改圖片，請透過酒館的畫面更換，或先另存一份再改。`, { okOnly: true }).catch(() => {});
+              location.reload();
+            } else { toast('已還原，重新載入中…'); setTimeout(() => location.reload(), 600); }
+          } catch (e) { fail(e); }
         } }, ic('list-restart', '還原')),
         h('button', { type: 'button', class: 'small', title: '下載成一個完整的檔案（含圖片）', onclick: () => exportFile({ kind: 'backup', id: b.name }, `/api/backups/${b.name}/download`) }, ic('save', '下載')),
         h('button', { type: 'button', class: 'small icon', title: '刪除這份備份', onclick: async () => {
@@ -438,10 +504,10 @@ async function openSettings() {
       h('p', { class: 'muted small-note' }, '導演只負責規劃方向，讀最近幾則通常就夠；用本機模型（LM Studio 等）時選「全部」，導演和角色開頭相同，可以重用快取、反而更快（導演交給下面的輔助模型時，兩邊不是同一個模型，就沒有這個好處）。聊天紀錄太長時的處理方式，請見「提示詞設定 → 記憶與上下文壓縮」。')),
     auxBox,
     resetRow(async () => {
-      if (!await askConfirm('把「API 設定」這一頁填回程式的預設值？\n\n會填回預設的：供應商、API 位址、模型、思考程度、生成參數（最大回應、上下文長度、Temperature、Top P、重複懲罰、自動重試）與導演讀取的則數。API 金鑰與模型設定檔不會改變。\n\n只是填進畫面，按「儲存設定」才會保存；按「還原」或離開設定頁就維持原本的設定。')) return;
+      if (!await askConfirm('把「API 設定」這一頁填回程式的預設值？\n\n會填回預設的：供應商、API 位址、模型、思考程度、生成參數（最大回應、上下文長度、Temperature、Top P、重複懲罰、自動重試）與導演讀取的則數。API 金鑰與模型設定檔不會改變。\n\n只是填進畫面，按「儲存設定」才會保存；按「放棄修改」或離開設定頁就維持原本的設定。')) return;
       fillModelDefaults(await getDefaults());
       markModelDirty(); // 看得出畫面上的已經不是設定檔存的內容
-      toast('已填入預設值：按「儲存設定」才會保存，按「還原」可以取消', false, 6000);
+      toast('已填入預設值：按「儲存設定」才會保存，按「放棄修改」可以取消', false, 6000);
     }));
   // 垃圾桶：刪除的角色、大世界、世界書、對話與圖片，保留天數內可以還原
   const KIND_LABEL = { char: '角色', bigworld: '大世界', worlds: '世界書', chats: '對話', images: '圖片' };
@@ -544,6 +610,30 @@ async function openSettings() {
       h('label', {}, h('span', {}, '語言提醒（送給模型的文字，可以修改；改過之後選單會顯示「（自訂）」）'), f.language_note = langNote),
       h('p', { class: 'muted small-note' }, '這段提醒會放在每次送給模型的內容最後面（模型最容易注意到的位置），角色、旁白與整理記憶都會帶上。角色卡、世界書或聊天紀錄是其他語言時，或思考型模型把思考預算調低時，比較不會被帶著換成其他語言。重新選一次語言，就會換回那個語言的預設文字；清空輸入框就不送語言提醒。'),
       h('p', { class: 'note-warn' }, h('b', {}, '注意：'), '這只是對模型的要求，並非對所有模型都有效。小型或本機模型、部分思考型模型仍可能夾雜其他語言；聊天紀錄裡已經有一大段其他語言時，也容易被帶著走，這時可以刪掉或重新生成那幾則，或開一段新對話。主要系統提示等提示詞本身是中文，選其他語言時不用改它們。')),
+    // 寫作：規則放在系統提示之後（不影響快取），量測上一則的提醒放在聊天紀錄之後（lib/writing.js）
+    h('fieldset', {}, h('legend', {}, '寫作'),
+      h('p', { class: 'muted small-note' }, '不用改提示詞，就能控制回覆的長度、對白的比例與文風。全部是「不指定」或空白時，送出的提示詞和沒有這些設定時完全相同。這些設定是所有角色與世界的預設；'
+        + '回覆長度、對白比例可以在對話頁（標題列的長度選單、「對話設定」）只替某一段對話另外指定，指定過的對話不會跟著這裡改。'),
+      h('div', { class: 'row' },
+        h('label', {}, h('span', {}, '回覆長度'), f.reply_length),
+        h('label', {}, h('span', {}, '對白比例'), f.dialogue_ratio)),
+      lenWarn,
+      h('p', { class: 'muted small-note' }, h('b', {}, '回覆長度：'), '要求每次回覆寫到大約這個長度（English 以 words 計）。上一則明顯太短或太長時，下一次會再提醒一次；上一則是開場白、被截斷或按了停止時不提醒。'
+        + '這一項優先於主要系統提示與大世界提示裡寫的段落數。大世界「輪流發言」時不套用（每位角色本來就只寫一兩段，整輪的長度由導演安排）。'),
+      h('p', { class: 'muted small-note' }, h('b', {}, '對白比例：'), '讓角色多開口。個性寡言的角色台詞照樣簡短，用動作補足。上一則對白太少時，下一次會加一句提醒。大世界「輪流發言」時只套用在角色身上，旁白與導演不套用。'),
+      h('label', {}, h('span', {}, '文風範例（只模仿寫法，不使用其中的人物與情節）'), f.style_sample),
+      styleCount,
+      h('p', { class: 'muted small-note' }, '貼兩三百字以上喜歡的文字。範例裡的人物、物品模型容易照搬，選一段故事裡不會發生的場景比較好，人名換成「她／他」。範例的語言最好和對話語言相同。'
+        + '角色怎麼說話仍以角色卡為準，這裡只影響敘事的筆法。每次送出都會帶上這段文字（約 1 字 1.5 tokens），上下文小的本機模型建議短一點。'),
+      h('label', {}, h('span', {}, '詞彙替換（生成後自動把舊詞換成新詞）'), f.text_replacements),
+      replaceInfo,
+      ignoreRow,
+      h('p', { class: 'muted small-note' }, h('b', {}, '寫法：'), '每行一條「舊詞 → 新詞」（也可以用 -> 或 =>）；好幾個舊詞換成同一個用 | 隔開；箭頭右邊空白＝刪除；'
+        + '/正規表示式/ → 新詞 可以用正規表示式（旗標可以加 i、m、s、u，新詞可以用 $1）；# 開頭的行是註解。正規表示式依寫的順序先套用，一般詞彙長的優先。'),
+      h('p', { class: 'muted small-note' }, '每次回覆寫完（包括按了停止）就替換，存下來與之後送給 AI 的都是替換後的文字，模型也就抄不到原本的套話。替換過的回覆下方有「原文」按鈕可以看替換前的內容。'
+        + '狀態欄、思考與程式碼區塊不會被替換；按「繼續」時只替換接著寫的部分。只影響之後的新回覆，已經寫好的訊息不會改。大世界的角色與旁白都會套用。'
+        + '不知道要寫哪些？到對話頁的「對話設定 → 重複的寫法」，可以找出 AI 最近一直重複的寫法，一鍵加進來。'),
+      h('p', { class: 'note-warn' }, h('b', {}, '注意：'), '用刪除處理套話容易把句子弄斷，例如「他眼中閃過一絲驚訝」刪掉「眼中閃過一絲」會變成「他驚訝」。建議整個片語換成另一種寫法，或用正規表示式連同後面的字一起處理。')),
     h('fieldset', {}, h('legend', {}, '系統提示詞'),
       h('label', {}, h('span', {}, '主要系統提示（每次都會送出；角色卡的系統提示接在後面）'), f.main_prompt = h('textarea', { rows: 8, value: s.main_prompt })),
       h('label', { class: 'check' }, f.use_card_sys = h('input', { type: 'checkbox', checked: s.use_card_system_prompt }), '同時注入角色卡的系統提示（接在主要系統提示後面）'),
@@ -586,9 +676,11 @@ async function openSettings() {
     h('fieldset', {}, h('legend', {}, '全域世界書（對所有角色生效）'),
       worldChecks.length ? worldChecks : h('p', { class: 'muted' }, '尚無世界書，可在「世界書」中建立或匯入。')),
     resetRow(async () => {
-      if (!await askConfirm('把「提示詞設定」這一頁填回程式的預設值？\n\n會填回預設的：對話語言（繁體中文）、主要系統提示、大世界系統提示、狀態欄保留則數、記憶與上下文壓縮的設定、聊天紀錄上限（角色 16k、大世界 32k）、整理記憶的指令，並取消勾選所有全域世界書。\n\n只是填進畫面，按「儲存設定」才會保存；按「還原」或離開設定頁就維持原本的設定。')) return;
+      if (!await askConfirm('把「提示詞設定」這一頁填回程式的預設值？\n\n會填回預設的：回覆長度與對白比例（不指定）、主要系統提示、是否注入角色卡的系統提示、大世界系統提示、狀態欄保留則數、記憶與上下文壓縮的設定、聊天紀錄上限（角色 16k、大世界 32k）、整理記憶的指令、記憶庫的設定，並取消勾選所有全域世界書。\n\n不會改變：對話語言、文風範例、詞彙替換。\n\n只是填進畫面，按「儲存設定」才會保存；按「放棄修改」或離開設定頁就維持原本的設定。')) return;
       const d = await api('GET', '/api/settings/defaults');
-      setLang(d.reply_language);
+      // 對話語言、文風範例、詞彙替換是你自己選或慢慢累積的內容，不算「設定值」：恢復預設時保留
+      f.reply_length.value = d.reply_length || ''; f.dialogue_ratio.value = d.dialogue_ratio || '';
+      showLenWarn();
       f.main_prompt.value = d.main_prompt; f.use_card_sys.checked = d.use_card_system_prompt; f.keep_status.value = d.keep_status;
       f.world_prompt.value = d.world_prompt; f.mem_on.checked = d.memory_enabled; f.mem_auto.checked = d.memory_auto;
       f.history_cap_char.value = String(d.history_cap_char); f.history_cap_world.value = String(d.history_cap_world);
@@ -596,11 +688,15 @@ async function openSettings() {
       f.mem_prompt.value = d.memory_prompt;
       f.archive_on.checked = d.archive_enabled; f.archive_tokens.value = String(d.archive_tokens); f.archive_scan.value = String(d.archive_scan);
       for (const l of worldChecks) $('input', l).checked = false;
-      toast('已填入預設值：按「儲存設定」才會保存，按「還原」可以取消', false, 6000);
+      toast('已填入預設值：按「儲存設定」才會保存，按「放棄修改」可以取消', false, 6000);
     }));
 
+  // 回覆長度的提醒：API 設定頁的最大回應 tokens 改了也要更新（兩頁都建好之後才接上）
+  f.max_tokens?.addEventListener('input', showLenWarn);
+  showLenWarn();
+
   // 外觀：改了立刻預覽，按「儲存設定」才保存；沒儲存就離開設定頁會還原
-  applyAppearance(s.appearance, s.bg_ver); // 打開設定頁（含「還原」）時，以已儲存的為準
+  applyAppearance(s.appearance, s.bg_ver); // 打開設定頁（含「放棄修改」）時，以已儲存的為準
   const ap = { ...APPEARANCE_DEFAULT, ...(s.appearance || {}) };
   let bgVer = s.bg_ver || 0;
   const preview = () => { applyAppearance(ap, bgVer, false); imgBox.hidden = ap.background !== 'image'; };
@@ -663,7 +759,7 @@ async function openSettings() {
       h('p', { class: 'muted small-note' }, '關閉時（預設），網路上的圖片要點一下才會載入：圖片網址可能是別人設的，一載入對方就會知道你的 IP，也可能被拿來把對話內容夾帶在網址裡送出去。只用自己信任的角色卡時可以打開。')),
     h('p', { class: 'muted small-note' }, '改動會立刻預覽，按「儲存設定」才會保存；沒有儲存就離開設定頁會還原。背景圖選好就會上傳。'),
     resetRow(async () => {
-      if (!await askConfirm('把「外觀」這一頁填回程式的預設值？\n\n會填回預設的：動畫（開啟）、背景（星空）、背景變暗程度、主題色（星光藍）、字級（標準）、打開對話時顯示的則數（100 則）。已上傳的背景圖檔案會保留。\n\n會先預覽，按「儲存設定」才會保存；按「還原」或離開設定頁就維持原本的設定。')) return;
+      if (!await askConfirm('把「外觀」這一頁填回程式的預設值？\n\n會填回預設的：動畫（開啟）、背景（星空）、背景變暗程度、主題色（星光藍）、字級（標準）、打開對話時顯示的則數（100 則）。已上傳的背景圖檔案會保留。\n\n會先預覽，按「儲存設定」才會保存；按「放棄修改」或離開設定頁就維持原本的設定。')) return;
       const d = await api('GET', '/api/settings/defaults');
       Object.assign(ap, d.appearance);
       for (const [k, el] of Object.entries(apEls)) el.value = String(ap[k]);
@@ -671,7 +767,7 @@ async function openSettings() {
       colorIn.value = ap.accent || '#79a8ff'; renderSwatches();
       f.chat_render.value = String(d.chat_render); f.ext_img.checked = !!d.external_images;
       preview(); // 只預覽：沒儲存就離開設定頁會自動還原
-      toast('已套用預設值預覽：按「儲存設定」才會保存，按「還原」可以取消', false, 6000);
+      toast('已套用預設值預覽：按「儲存設定」才會保存，按「放棄修改」可以取消', false, 6000);
     }));
   imgBox.hidden = ap.background !== 'image';
 
@@ -860,7 +956,7 @@ async function openSettings() {
   const aboutBtn = tabBar.querySelectorAll('button')[tabKeys.indexOf('about')];
   aboutBtn?.classList.add('about-tab');
   aboutBtn?.classList.toggle('has-dot', !!state.update?.newer); // 分頁列還沒放進畫面：直接設定（之後的變化由 markUpdateDot 處理）
-  const body = h('div', {}, tabBar, systemPane, promptPane, dataPane, appearancePane, userPane, aboutPane);
+  const body = h('div', {}, systemPane, promptPane, dataPane, appearancePane, userPane, aboutPane);
 
   /**
    * 儲存設定。only：只存一部分，其他分頁的變更不動
@@ -891,6 +987,7 @@ async function openSettings() {
       ...user,
       reply_language: f.reply_language.value,
       language_custom: f.reply_language.value === 'custom' ? f.language_note.value : '',
+      reply_length: f.reply_length.value, dialogue_ratio: f.dialogue_ratio.value, style_sample: f.style_sample.value, text_replacements: f.text_replacements.value,
       main_prompt: f.main_prompt.value, use_card_system_prompt: f.use_card_sys.checked, world_prompt: f.world_prompt.value,
       keep_status: Math.max(3, +f.keep_status.value || 3),
       memory_enabled: f.mem_on.checked, memory_auto: f.mem_auto.checked,
@@ -919,6 +1016,7 @@ async function openSettings() {
     }
     const r = await api('PUT', '/api/settings', patch);
     state.settings = r.settings;
+    if (r.replace_errors?.length) toast(`詞彙替換有 ${r.replace_errors.length} 行不能用（其他行照常套用），原因寫在「提示詞設定 → 寫作」`, true, 7000);
     if ('trash_days' in patch) api('GET', '/api/trash').then(renderTrash).catch(() => {}); // 縮短保留天數時已清掉過期的
     if (!only) {
       applySavedAppearance();
@@ -938,6 +1036,7 @@ async function openSettings() {
   }
   // 設定是獨立頁面（底部切換欄的「設定」），不是彈出視窗
   $('#settingsBody').innerHTML = ''; $('#settingsBody').append(body);
+  $('#settingsTabs').innerHTML = ''; $('#settingsTabs').append(tabBar); // 分頁列在捲動區外面（見 index.html）
   // 還沒儲存的修改：第一次點或按鍵時記下當下的內容（那時非同步載入的欄位都已經好了），離開設定頁時比較
   const ctrls = () => [...body.querySelectorAll('input:not([type=file]), select, textarea')];
   // 金鑰欄：顯示出來的已儲存金鑰（data-orig）、遮罩符號都算「沒有改」
@@ -949,7 +1048,7 @@ async function openSettings() {
   state.settingsDirty = () => base !== null && snap() !== base;
   $('#settingsFoot').innerHTML = '';
   $('#settingsFoot').append(
-    h('button', { title: '放棄尚未儲存的變更', onclick: () => openSettings().catch(fail) }, '還原'),
+    h('button', { title: '放棄尚未儲存的變更，回到上次儲存的設定', onclick: () => openSettings().catch(fail) }, ic('undo-2', '放棄修改')),
     h('button', { class: 'primary', onclick: () => saveFromFooter().catch(fail) }, '儲存設定'));
 
   /**

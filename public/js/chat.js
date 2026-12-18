@@ -184,6 +184,7 @@ async function renderModelPick(refresh = false) {
     renderModelPick(true).catch(fail);
   };
   renderThinkPick();
+  renderLenPick();
 }
 
 // 模型選單左邊的思考選單：只對這段對話有效（存在對話裡，送出前依供應商換成各自的參數）
@@ -216,7 +217,7 @@ function renderThinkPick() {
   const own = !!sel.value;
   sel.closest('.think-pick').classList.toggle('on', own);
   sel.closest('.think-pick').title = `思考程度（只對這段對話有效）：${own ? '這段對話自己指定' : `跟隨模型設定檔（${profileThinkLabel()}；模型設定檔沒指定時是 API 的預設檔位）`}。`
-    + '關閉～高只對會思考的模型有效；「模擬思考」給不會思考的模型用：要求先寫一段簡短的思考再回覆，同時關閉模型原生的思考。思考也會佔用回覆長度；在「設定 → API 設定」改模型設定檔的預設。';
+    + '關閉～高只對會思考的模型有效；「模擬思考」給不會思考的模型用：要求先寫一段簡短的思考再回覆，同時關閉模型原生的思考。思考也會佔用最大回應 tokens；在「設定 → API 設定」改模型設定檔的預設。';
 }
 /** 存這段對話的思考檔位（null＝跟隨模型設定） */
 async function saveChatThink(v) {
@@ -227,6 +228,50 @@ async function saveChatThink(v) {
   toast(v ? `這段對話的思考改成「${THINK_LEVELS.find(([k]) => k === v)[1]}」，下一次生成開始使用` : '這段對話的思考改回跟隨模型設定');
 }
 $('#thinkPick').onchange = () => saveChatThink($('#thinkPick').value || null).catch(e => { fail(e); renderThinkPick(); });
+
+// 思考選單左邊的回覆長度選單：只對這段對話有效（存在對話的 reply_length；沒有＝跟隨設定頁，'off'＝這段對話不指定）。
+// 對話設定裡的回覆長度、對白比例也用這裡的選項與存檔（對白比例只放在對話設定，標題列放不下）
+const WRITING_LABEL = { reply_length: '回覆長度', dialogue_ratio: '對白比例' };
+/** 選項：[[值, 文字]]；short＝標題列用短的（短、中…），否則附上大約的字數 */
+function writingChoices(k, short) {
+  const w = state.writing || {};
+  if (k === 'reply_length') return Object.entries(w.lengths || {}).map(([v, r]) => [v, short ? r.label : lengthLabel(v, r)]);
+  return Object.entries(w.dialogue || {});
+}
+/** 選單內容：跟隨設定（附上設定頁目前選的）、不指定、各選項；own＝這段對話存的值 */
+function writingOptions(sel, k, own, short) {
+  const choices = writingChoices(k, short);
+  const g = (state.settings || {})[k] || '';
+  const gText = g ? choices.find(([v]) => v === g)?.[1] || g : '不指定';
+  // 標題列和思考選單一樣把值放前面（太窄被截斷時還看得到是哪一個）
+  sel.replaceChildren(h('option', { value: '' }, short ? `${gText}（跟隨設定）` : `跟隨設定：${gText}`), h('option', { value: 'off' }, '不指定'),
+    ...choices.map(([v, t]) => h('option', { value: v }, t)));
+  sel.value = own === 'off' || choices.some(([v]) => v === own) ? own : '';
+}
+/** 大世界輪流發言：不套用回覆長度（每位角色每次 1～2 段，整輪的長度由導演決定） */
+const lengthNotUsed = () => !!state.char?.is_world && chatTurnMode() === 'turns';
+const LENGTH_NOT_USED = '大世界「輪流發言」時不套用回覆長度：每位角色每次寫 1～2 段，整輪的長度由導演決定。';
+function renderLenPick() {
+  const sel = $('#lenPick');
+  if (!sel || !state.chat) return;
+  writingOptions(sel, 'reply_length', state.chat.reply_length, true);
+  const box = sel.closest('.len-pick'), notUsed = lengthNotUsed();
+  sel.disabled = notUsed;
+  box.classList.toggle('on', !!sel.value && !notUsed);
+  box.title = notUsed ? LENGTH_NOT_USED
+    : `回覆長度（只對這段對話有效）：${sel.value ? '這段對話自己指定' : '跟隨設定頁（設定 → 提示詞設定 → 寫作）'}。`
+      + '要求每次回覆寫到大約這個長度；要改所有對話的預設，請到設定頁。最大回應 tokens 不夠時回覆會被截斷，「對話設定」會提醒。';
+}
+/** 存這段對話的回覆長度或對白比例（null＝跟隨設定頁，'off'＝不指定） */
+async function saveChatWriting(k, v) {
+  const charId = state.char.id, chatId = state.chatId;
+  const r = await api('PUT', `/api/characters/${charId}/chats/${chatId}`, { [k]: v });
+  if (state.chatId === chatId) { if (r[k]) state.chat[k] = r[k]; else delete state.chat[k]; }
+  renderLenPick();
+  const t = !v ? '改回跟隨設定頁' : v === 'off' ? '改成不指定' : `改成「${writingChoices(k, true).find(([x]) => x === v)?.[1] || v}」`;
+  toast(`這段對話的${WRITING_LABEL[k]}${t}，下一次生成開始使用`);
+}
+$('#lenPick').onchange = () => saveChatWriting('reply_length', $('#lenPick').value || null).catch(e => { fail(e); renderLenPick(); });
 
 function renderHead() {
   renderSpeakerBar();
@@ -420,7 +465,7 @@ async function openChatSettings() {
   const GEN = [
     ['context_tokens', '上下文長度（tokens）', s.context_tokens, { min: 256, max: 1e8, step: 512 }],
     ['temperature', '創意發散度（Temperature）', s.temperature, { min: 0, max: 2, step: 0.05 }],
-    ['max_tokens', '回覆長度（最大回應 tokens）', s.max_tokens, { min: 16, max: 1e6, step: 16 }],
+    ['max_tokens', '最大回應 tokens（回覆上限）', s.max_tokens, { min: 16, max: 1e6, step: 16 }],
   ];
   const genField = ([k, label, def, o]) => {
     const inp = h('input', { type: 'number', min: o.min, max: o.max, step: o.step, value: Number.isFinite(c[k]) ? String(c[k]) : '', placeholder: `跟隨模型設定（${def ?? '—'}）` });
@@ -440,22 +485,46 @@ async function openChatSettings() {
     };
     return h('label', {}, h('span', {}, label), inp);
   };
-  const [ctxField, tempField, lenField] = GEN.map(genField);
+  const [ctxField, tempField, maxField] = GEN.map(genField);
+  // 回覆長度、對白比例：只對這段對話有效（回覆長度和標題列的長度選單是同一個設定）
+  const lenSel = h('select', {}), dlgSel = h('select', {});
+  writingOptions(lenSel, 'reply_length', c.reply_length);
+  writingOptions(dlgSel, 'dialogue_ratio', c.dialogue_ratio);
+  if (lengthNotUsed()) { lenSel.disabled = true; lenSel.title = LENGTH_NOT_USED; }
+  const lenField = h('label', {}, h('span', {}, '回覆長度'), lenSel);
+  const dlgField = h('label', {}, h('span', {}, '對白比例'), dlgSel);
+  // 這段對話實際的回覆長度：最大回應 tokens 不夠寫那麼長就提醒
+  const lenWarn = h('p', { class: 'note-warn' });
+  const showLenWarn = () => {
+    const v = $('input', maxField).value.trim();
+    const len = lengthNotUsed() ? '' : lenSel.value === 'off' ? '' : lenSel.value || s.reply_length;
+    const t = lengthTokenWarn(len, s.reply_language, v === '' ? s.max_tokens : +v);
+    lenWarn.textContent = t; lenWarn.hidden = !t;
+  };
+  $('input', maxField).addEventListener('input', showLenWarn);
+  showLenWarn();
+  lenSel.onchange = () => { showLenWarn(); saveChatWriting('reply_length', lenSel.value || null).catch(fail); };
+  dlgSel.onchange = () => saveChatWriting('dialogue_ratio', dlgSel.value || null).catch(fail);
   // 思考程度：和標題列模型選單左邊的思考選單是同一個設定
   const thinkSel = h('select', {});
   thinkOptions(thinkSel, c.think);
   thinkSel.onchange = () => saveChatThink(thinkSel.value || null).catch(fail);
   const thinkField = h('label', { title: '關閉～高只對會思考的模型有效；「模擬思考」給不會思考的模型用' }, h('span', {}, '思考程度'), thinkSel);
 
-  // 這段對話的你：跟隨設定頁／使用者設定檔／這段對話自訂的名字與人設
+  // 這段對話的你：名字與頭像跟隨設定頁／用使用者設定檔／自訂名字；人設三種都可以只在這段對話另外寫（不改設定檔、不改名字）
   const personas = s.personas || [];
   const youSel = h('select', {}, h('option', { value: '' }, `跟隨設定頁（目前：${s.user_name || 'User'}；在設定頁切換時，名字可能前後不一致）`),
     personas.map(p => h('option', { value: 'p:' + p.id }, `使用者設定檔：${p.name}｜${p.user_name}`)),
-    h('option', { value: 'custom' }, '自訂（只用在這段對話）'));
+    h('option', { value: 'custom' }, '自訂名字（只用在這段對話）'));
   youSel.value = c.persona_id && personas.some(p => p.id === c.persona_id) ? 'p:' + c.persona_id
-    : (c.user_name || c.user_persona) ? 'custom' : '';
+    : c.user_name ? 'custom' : '';
   const nameIn = h('input', { type: 'text', value: c.user_name || '', placeholder: `留空＝用設定頁的名字（${s.user_name || 'User'}）` });
-  const personaIn = h('textarea', { rows: 4, value: c.user_persona || '', placeholder: '留空＝用設定頁的人設' + (s.user_persona?.trim() ? `：${s.user_persona.trim().slice(0, 40)}…` : '（目前沒有）') });
+  const personaIn = h('textarea', { rows: 5, value: c.user_persona || '' });
+  // 選單目前選的那一項原本的人設（這段對話沒寫人設時用它）
+  const basePersona = () => {
+    const p = youSel.value.startsWith('p:') ? personas.find(q => q.id === youSel.value.slice(2)) : null;
+    return { text: ((p ? p.user_persona : s.user_persona) || '').trim(), from: p ? '使用者設定檔' : '設定頁' };
+  };
   const rerender = () => { if (state.chatId === chatId) renderMessages(); }; // 訊息上的名字與頭像跟著換
   // 這段對話實際用的名字（{{user}}）：使用者設定檔 > 這段對話自訂的 > 設定頁的
   const userNameOf = x => {
@@ -493,34 +562,55 @@ async function openChatSettings() {
   const youAv = h('span', { class: 'cs-you-av' });
   const showYouAv = () => { if (state.chatId === chatId) youAv.replaceChildren(userAvatarEl('cs-av')); };
   showYouAv();
-  const customBox = h('div', { class: 'form' },
-    h('label', {}, h('span', {}, '名字（{{user}}）'), nameIn),
-    h('label', {}, h('span', {}, '人設（會加入提示詞）'), personaIn),
-    h('div', { class: 'btns-right' }, h('button', { type: 'button', class: 'success', onclick: async () => {
-      try { await applyYou({ persona_id: null, user_name: nameIn.value, user_persona: personaIn.value }, '已儲存這段對話的名字與人設'); }
-      catch (e) { fail(e); }
-    } }, ic('save', '儲存名字與人設'))));
-  const syncYou = () => (customBox.hidden = youSel.value !== 'custom');
+  const nameBox = h('label', {}, h('span', {}, '名字（{{user}}）'), nameIn);
+  const saveYouBtn = h('button', { type: 'button', class: 'success', onclick: async () => {
+    try {
+      if (youSel.value === 'custom') await applyYou({ persona_id: null, user_name: nameIn.value, user_persona: personaIn.value }, '已儲存這段對話的名字與人設');
+      else {
+        // 只存人設：名字與頭像照用選單選的，不會觸發改名
+        const id = youSel.value ? youSel.value.slice(2) : null;
+        await applyYou({ persona_id: id, user_persona: personaIn.value }, personaIn.value.trim() ? '已儲存這段對話的人設' : `這段對話改回用${basePersona().from}的人設`);
+      }
+    } catch (e) { fail(e); }
+  } });
+  const copyBtn = h('button', { type: 'button', title: '把原本的人設帶進來，再改成這個世界觀的版本', onclick: () => {
+    const b = basePersona();
+    if (!b.text) return toast(`${b.from}沒有寫人設`, true);
+    if (personaIn.value.trim() && personaIn.value.trim() !== b.text && !confirm('要用原本的人設取代框裡目前的內容嗎？')) return;
+    personaIn.value = b.text; personaIn.focus();
+  } }, ic('copy', '帶入原本的人設'));
+  const youForm = h('div', { class: 'form' }, nameBox,
+    h('label', {}, h('span', {}, '這段對話的人設（會加入提示詞；不會改到使用者設定檔）'), personaIn),
+    h('div', { class: 'btns-right' }, copyBtn, saveYouBtn));
+  const syncYou = () => {
+    const custom = youSel.value === 'custom', b = basePersona();
+    nameBox.hidden = !custom;
+    personaIn.placeholder = `留空＝用${b.from}的人設` + (b.text ? `：${b.text.slice(0, 40)}${b.text.length > 40 ? '…' : ''}` : '（目前沒有）');
+    saveYouBtn.replaceChildren(...ic('save', custom ? '儲存名字與人設' : '儲存人設'));
+  };
   youSel.onchange = async () => {
     syncYou();
-    if (youSel.value === 'custom') return; // 自訂：填好再按「儲存」
+    if (youSel.value === 'custom') return; // 自訂名字：填好再按「儲存」
     try {
+      // 換名字與頭像的來源；這段對話寫的人設保留（它是配合這段對話的世界觀寫的）
       const id = youSel.value ? youSel.value.slice(2) : null;
-      await applyYou({ persona_id: id, user_name: '', user_persona: '' }, id ? '這段對話改用這個使用者設定檔' : '這段對話改回跟隨設定頁');
+      await applyYou({ persona_id: id, user_name: '' }, id ? '這段對話改用這個使用者設定檔' : '這段對話改回跟隨設定頁');
     } catch (e) { fail(e); }
   };
   syncYou();
   const youBox = h('fieldset', {}, h('legend', {}, '這段對話的你'),
-    h('div', { class: 'cs-you' }, youAv, h('label', { class: 'grow' }, h('span', {}, '名字、人設與頭像'), youSel)), customBox,
-    h('p', { class: 'muted small-note' }, '同一個角色開不同的對話時，可以扮演不同的身分。使用者設定檔會連頭像一起換（只換這段對話的）；自訂只換名字與人設（頭像用設定頁的）。使用者設定檔在「設定 → 使用者」新增，各自的頭像也在那裡設定。'),
+    h('div', { class: 'cs-you' }, youAv, h('label', { class: 'grow' }, h('span', {}, '名字與頭像'), youSel)), youForm,
+    h('p', { class: 'muted small-note' }, '同一個角色開不同的對話時，可以扮演不同的身分。使用者設定檔會連頭像一起換（只換這段對話的）；自訂名字時頭像用設定頁的。想保留名字、只依世界觀改能力或外表，就在「這段對話的人設」另外寫，使用者設定檔不會被改到。使用者設定檔在「設定 → 使用者」新增，各自的頭像也在那裡設定。'),
     h('p', { class: 'note-warn' }, h('b', {}, '提醒：'), '建議在對話剛開始時就決定名字。對話已經拉長後再換名字，舊訊息與記憶裡會留著舊名字（只會改送給 AI 的那一段，更早的不改），AI 可能把新舊名字當成兩個人；想換身分時，開一段新對話會比較乾淨。'));
 
   // 你扮演的 NPC：只有名字，台詞與行動由你寫；在輸入框旁的身分選單切換
   const npcList = h('div', { class: 'book-toggles' });
+  const npcEmpty = h('span', { class: 'muted small-note cs-npc-empty' }, '還沒有 NPC。'); // 放在「新增 NPC」旁邊，省一行
   const renderNpcs = () => {
     npcList.innerHTML = '';
     const list = state.chat.npcs || [];
-    if (!list.length) npcList.append(h('p', { class: 'muted small-note' }, '還沒有 NPC。'));
+    npcEmpty.hidden = !!list.length;
+    npcList.hidden = !list.length; // 沒有 NPC 時不佔空行
     for (const n of list) npcList.append(h('div', { class: 'prof-row' }, h('span', { class: 'grow' }, n),
       h('button', { type: 'button', class: 'small', onclick: async () => {
         // 改名要改到舊訊息，生成中不能改（生成存檔時會把訊息蓋回去）
@@ -543,7 +633,7 @@ async function openChatSettings() {
   const npcBox = h('fieldset', {}, h('legend', {}, '你扮演的 NPC'), npcList,
     h('div', { class: 'btns' }, h('button', { type: 'button', onclick: async () => {
       try { if (await addNpc()) { renderNpcs(); renderAsWho(); } } catch (e) { fail(e); }
-    } }, ic('plus', '新增 NPC'))),
+    } }, ic('plus', '新增 NPC')), npcEmpty),
     h('p', { class: 'muted small-note' }, '只需要名字，個性與台詞由你扮演。在輸入框旁的身分選單選「NPC：名字」再送出；送給 AI 時會標註是你扮演的 NPC，AI 不會替他們說話。移除只是不再列在選單裡，說過的話照樣保留。'));
 
   // 世界書：這段對話停用哪幾本（預設全部啟用）
@@ -561,18 +651,26 @@ async function openChatSettings() {
   };
   const body = h('div', { class: 'form chat-settings' },
     h('p', { class: 'muted small-note' }, '這裡的設定只對這段對話有效，其他對話不受影響。'),
+    // 常在對話開始時決定的放前面（你是誰、用哪些世界書），調好就少動的生成設定放後面
+    youBox,
+    npcBox,
+    h('fieldset', {}, h('legend', {}, '世界書'), bookList,
+      h('p', { class: 'muted small-note' }, '取消勾選＝這段對話不使用那本世界書（其他對話不受影響）。')),
     h('fieldset', {}, h('legend', {}, '生成與上下文'),
-      h('div', { class: 'row cs-grid' }, ctxField, h('label', {}, h('span', {}, '聊天紀錄最多送多少 tokens'), capSel), tempField, lenField, thinkField),
-      usage, room,
+      h('div', { class: 'row cs-grid' }, ctxField, h('label', {}, h('span', {}, '聊天紀錄最多送多少 tokens'), capSel), tempField, maxField, thinkField, lenField, dlgField),
+      lenWarn, usage, room,
       h('div', { class: 'muted small-note cs-help' },
         h('p', {}, '留空＝跟隨目前的模型設定（標題列選的模型設定檔，或「設定 → API 設定」）。'),
         h('p', {}, h('b', {}, '上下文長度：'), 'AI 一次能看到的總量。包含：系統提示、角色卡、世界書、你的人設、記憶、聊天紀錄，加上留給回覆的長度。請配合模型能力設定；超過模型的上限會被拒絕或截斷。'
           + '使用本機小模型（LM Studio、Ollama 等）時，不要超過載入模型時設定的長度；出錯、變得很慢或回覆被截斷時，請調小上下文長度。'),
         h('p', {}, h('b', {}, '聊天紀錄最多送多少 tokens：'), '只限制「聊天紀錄」。上下文長度扣掉其他內容後，剩下的空間才會給聊天紀錄。調低可以節省 Token、加快速度，建議將更早的劇情交給記憶。預設值在「提示詞設定 → 記憶與上下文壓縮」。'),
         h('p', {}, h('b', {}, '創意發散度：'), '越高越有變化，越低越平穩、貼近設定。'),
-        h('p', {}, h('b', {}, '回覆長度：'), '上下文裡預留給回覆的空間，影響回覆最多寫多長。模型的思考也會算在裡面。'),
-        h('p', {}, h('b', {}, '思考程度：'), '只對會思考的模型有效；「模擬思考」給不會思考的模型用。'))),
+        h('p', {}, h('b', {}, '最大回應 tokens：'), '上下文裡預留給回覆的空間，回覆最多只能寫這麼長，超過就會被截斷。模型的思考也會算在裡面。'),
+        h('p', {}, h('b', {}, '思考程度：'), '只對會思考的模型有效；「模擬思考」給不會思考的模型用。'),
+        h('p', {}, h('b', {}, '回覆長度、對白比例：'), '「跟隨設定」＝用「設定 → 提示詞設定 → 寫作」選的；「不指定」＝這段對話不加這條規則。回覆長度和標題列的長度選單是同一個設定。'
+          + (lengthNotUsed() ? LENGTH_NOT_USED : '')))),
     isWorld ? worldBox() : null, // 大世界：發言模式與每輪接話人數（和生成有關，接在生成與上下文後面）
+    repeatBox(),
     h('fieldset', {}, h('legend', {}, '記憶與工具'),
       h('p', { class: 'muted' }, memInfo(c) + (s.memory_enabled && c.memory?.trim() && cut ? `｜前 ${cut} 則已壓縮（不再送出原文）` : '')),
       h('div', { class: 'btns' },
@@ -591,15 +689,69 @@ async function openChatSettings() {
         h('button', { type: 'button', onclick: () => importChatFile(charId, { into: chatId }) }, ic('import', '匯入 SillyTavern 對話（.jsonl）'))),
       h('p', { class: 'muted small-note' }, c.messages.every(m => m.greeting)
         ? '匯入：這段對話還停在開場白，匯入的內容會直接取代開場白。'
-        : '匯入：這段對話已經有內容，會另外開一段新的對話，這段不受影響。')),
-    h('fieldset', {}, h('legend', {}, '世界書'), bookList,
-      h('p', { class: 'muted small-note' }, '取消勾選＝這段對話不使用那本世界書（其他對話不受影響）。')),
-    npcBox,
-    youBox);
+        : '匯入：這段對話已經有內容，會另外開一段新的對話，這段不受影響。')));
   openModal(`對話設定：${c.title}`, body, [h('button', { 'data-close': true }, '關閉')], { esc: true, wide: true, fixed: true }); // 1100 × 975（寬 1100px、高度固定）
   refreshUsage().catch(() => { usage.textContent = ''; });
   loadBooks().catch(() => { bookList.textContent = '無法讀取世界書'; });
 
+  /**
+   * 重複的寫法：最近 12 則 AI 回覆裡重複出現的敘述片語（按了才找；只列給你看，不會放進提示詞）。
+   * 每個片語可以「加入替換」（在設定的詞彙替換最後面加一行）或「忽略」（之後所有對話都不再列出）
+   */
+  function repeatBox() {
+    const list = h('div', { class: 'repeat-list' });
+    const note = t => h('p', { class: 'muted small-note' }, t);
+    const row = it => {
+      const el = h('div', { class: 'repeat-row' });
+      const main = h('div', { class: 'rp-main' },
+        h('div', {}, h('b', {}, it.text), h('span', { class: 'muted' }, `　出現在 ${it.count} 則`)),
+        h('div', { class: 'rp-sample' }, it.sample.before, h('mark', {}, it.text), it.sample.after));
+      const done = msg => { el.remove(); toast(msg); if (!list.querySelector('.repeat-row')) list.replaceChildren(note('清單上的片語都處理完了。')); };
+      // 加入替換：就地展開，舊詞可以改（例如改短一點、改成正規表示式），新詞空白＝刪除
+      const add = () => {
+        if (el.querySelector('.rp-edit')) return;
+        const oldIn = h('input', { type: 'text', value: it.text }), newIn = h('input', { type: 'text', placeholder: '新詞（空白＝刪除）' });
+        const err = h('p', { class: 'note-warn', hidden: true });
+        const ok = async () => {
+          const line = `${oldIn.value.trim()} → ${newIn.value.trim()}`.trim();
+          const chk = await api('POST', '/api/writing/check-replacements', { text: line });
+          if (chk.errors.length) { err.textContent = chk.errors[0].reason; err.hidden = false; return; }
+          const cur = (await api('GET', '/api/settings')).settings.text_replacements || ''; // 以伺服器上的為準（設定頁可能剛改過）
+          const r = await api('PUT', '/api/settings', { text_replacements: (cur && !cur.endsWith('\n') ? cur + '\n' : cur) + line });
+          state.settings = r.settings;
+          done(`已加入詞彙替換：${line}。之後的新回覆會套用`);
+        };
+        el.append(h('div', { class: 'rp-edit' },
+          h('div', { class: 'row' }, h('label', {}, h('span', {}, '舊詞'), oldIn), h('label', {}, h('span', {}, '新詞'), newIn)),
+          err,
+          h('p', { class: 'muted small-note' }, '用刪除處理套話容易把句子弄斷（例如「他眼中閃過一絲驚訝」刪掉「眼中閃過一絲」會變成「他驚訝」），建議換成另一種寫法。只影響之後的新回覆，已經寫好的訊息不會改。'),
+          h('div', { class: 'btns' }, h('button', { type: 'button', class: 'primary', onclick: () => ok().catch(fail) }, '加入'),
+            h('button', { type: 'button', onclick: () => el.querySelector('.rp-edit').remove() }, '取消'))));
+        newIn.focus();
+      };
+      const ignore = async () => {
+        const r = await api('POST', '/api/writing/repeat-ignore', { text: it.text });
+        if (state.settings) state.settings.repeat_ignore = r.repeat_ignore;
+        done(`之後不再列出「${it.text}」（可以在設定頁清除忽略清單）`);
+      };
+      el.append(main, h('div', { class: 'btns' },
+        h('button', { type: 'button', class: 'small', onclick: add }, ic('plus', '加入替換')),
+        h('button', { type: 'button', class: 'small', onclick: () => ignore().catch(fail) }, ic('eye-off', '忽略'))));
+      return el;
+    };
+    const find = async () => {
+      list.replaceChildren(note('尋找中…'));
+      const r = await api('GET', `${url}/repeats`);
+      if (r.replies < 3) return list.replaceChildren(note(`對話還太短：至少要有 3 則 AI 回覆才找得出來（開場白不算，目前 ${r.replies} 則）。`));
+      if (!r.items.length) return list.replaceChildren(note(`最近 ${r.replies} 則回覆裡沒有找到重複的敘述片語。`
+        + (r.english ? '（英文對話目前不支援，只會找中日文的片語）' : '')));
+      list.replaceChildren(note(`最近 ${r.replies} 則回覆裡，出現在 3 則以上的敘述片語（台詞、人名、角色卡與世界書裡本來就有的詞不算）：`), ...r.items.map(row));
+    };
+    return h('fieldset', {}, h('legend', {}, '重複的寫法'),
+      h('p', { class: 'muted small-note' }, '找出 AI 最近一直重複的敘述寫法（例如「眼中閃過一絲」），挑出討厭的加進詞彙替換，之後的新回覆就會自動換掉。只是列給你看，不會改提示詞，也不會改已經寫好的訊息。'),
+      h('div', { class: 'btns' }, h('button', { type: 'button', onclick: () => find().catch(e => { list.replaceChildren(); fail(e); }) }, ic('search', '找出重複的寫法'))),
+      list);
+  }
   /** 大世界：發言模式（開始後不能改）與每輪最多幾位角色接話 */
   function worldBox() {
     const mode = chatTurnMode();
@@ -1426,6 +1578,9 @@ function renderMessage(m, i) {
   const actions = h('div', { class: 'mactions' });
   // 左下角：回應耗時（滑鼠移上去看毫秒）
   if (!isUser && m.timing?.total >= 0) actions.append(h('span', { class: 'mtiming', title: timingTitle(m.timing) }, icon('timer'), fmtSec(m.timing.total)));
+  // 詞彙替換過的版本：看替換前的原文（唯讀）
+  const raw = !isUser && Array.isArray(m.swipe_raw) ? m.swipe_raw[m.swipe_id || 0] : '';
+  if (raw) actions.append(btn(ic('eye', '原文'), `看詞彙替換前的原文${m.timing?.replaced ? `（已替換 ${m.timing.replaced} 處）` : ''}`, () => showRawText(raw, m.timing?.replaced)));
   if (isLast && !isUser) {
     const n = m.swipes?.length || 1, cur = (m.swipe_id || 0) + 1;
     if (n > 1) actions.append(btn(icon('chevron-left'), '上一個版本', () => swipe(i, -1), cur <= 1), h('span', { class: 'swipe-n' }, `${cur}/${n}`), btn(icon('chevron-right'), cur < n ? '下一個版本' : '生成新版本', () => swipe(i, 1)));
@@ -1474,11 +1629,25 @@ function renderMessage(m, i) {
 const editOf = m => { const e = m.edits?.[m.swipe_id || 0]; return e && typeof e.other === 'string' ? e : null; };
 function setEdited(m, text) {
   const k = m.swipe_id || 0, e = editOf(m);
+  dropRaw(m);
   const original = e ? (e.orig ? m.content : e.other) : m.content;
   m.edits = { ...(m.edits || {}) };
   if (text === original) delete m.edits[k]; // 改回和最初版一樣：當成沒改過
   else m.edits[k] = { other: original };
   if (!Object.keys(m.edits).length) delete m.edits;
+}
+/** 改了這個版本的內容：詞彙替換前的原文對不上了，拿掉（伺服器存檔時也會拿掉） */
+function dropRaw(m) {
+  const k = m.swipe_id || 0;
+  if (!Array.isArray(m.swipe_raw) || !m.swipe_raw[k]) return;
+  m.swipe_raw = m.swipe_raw.map((r, j) => (j === k ? '' : r));
+  if (!m.swipe_raw.some(Boolean)) delete m.swipe_raw;
+}
+/** 詞彙替換前的原文（唯讀）。還原成原文：要的話可以複製後用「編輯」貼回去 */
+function showRawText(raw, n) {
+  openModal('詞彙替換前的原文', h('div', {},
+    h('p', { class: 'muted small-note' }, (n ? `這則回覆套用詞彙替換，換了 ${n} 處。` : '') + '下面是替換前的原文，只能看不能改；想用原文時，可以複製後按「編輯」貼回去。替換規則在「設定 → 提示詞設定 → 寫作」。'),
+    h('div', { class: 'raw-text' }, raw)), [h('button', { 'data-close': true }, '關閉')], { esc: true });
 }
 /**
  * 已經整理進記憶的訊息改了內容：編輯當下只提醒，記憶先不動；
@@ -1497,6 +1666,7 @@ async function toggleEdited(i) {
   const m = state.chat.messages[i], e = editOf(m);
   if (!e) return;
   const k = m.swipe_id || 0, shown = m.content;
+  dropRaw(m);
   m.content = e.other;
   if (m.swipes) m.swipes[k] = e.other;
   m.edits = { ...m.edits, [k]: e.orig ? { other: shown } : { other: shown, orig: true } };
@@ -1943,6 +2113,8 @@ function timingTitle(t) {
   const lines = [`第一個字：${fmtMs(t.first ?? 0)}`, `總共：${fmtMs(t.total)}`];
   if (t.director) lines.unshift(`導演規劃：${fmtMs(t.director)}（不含在上面的時間裡）`);
   if (t.tps) lines.push(`輸出速度：約 ${t.tps} tokens／秒`);
+  if (t.cut) lines.push('沒有寫完（達到最大回應 tokens 或按了停止）');
+  if (t.replaced) lines.push(`詞彙替換：已替換 ${t.replaced} 處`);
   return '回應耗時\n' + lines.join('\n');
 }
 function showUsage() {
@@ -2086,6 +2258,7 @@ async function openPreview() {
     const body = h('div', {},
       h('p', { class: 'muted' }, `約 ${r.info.tokens} tokens｜使用歷史 ${r.info.history_used}/${r.info.history_total} 則｜觸發世界書：${r.info.world_entries.map(e => e.comment).join('、') || '無'}`
         + (r.info.archive_reserve ? `｜回想記憶庫：${(r.info.recalled || []).map(e => e.title).join('、') || '無'}` : '')),
+      r.info.writing ? h('p', { class: 'muted small-note' }, writingSummary(r.info.writing)) : null,
       r.info.preview_note ? h('p', { class: 'muted small-note' }, r.info.preview_note) : null,
       r.info.overflow > 0 ? h('p', { class: 'key-warning' }, overflowText(r.info)) : null,
       r.messages.map(m => h('div', { class: 'prompt-msg' }, h('div', { class: 'role' }, m.role), h('pre', {}, m.content))));

@@ -66,6 +66,7 @@
         </div>
         <!-- 記憶狀態指示：整理中、整理失敗、只整理到一半、待重新整理（沒事時不顯示）；點一下打開記憶視窗 -->
         <button id="memBadge" class="mem-badge" hidden></button>
+        <label class="model-pick think-pick len-pick"><i data-icon="text-align-start"></i><span class="pick-label">長度：</span><select id="lenPick" aria-label="回覆長度"></select></label>
         <label class="model-pick think-pick"><i data-icon="brain"></i><span class="pick-label">思考：</span><select id="thinkPick" aria-label="思考程度"></select></label>
         <label class="model-pick" title="選擇模型設定檔（設定 → API 設定 → 模型設定檔）"><i data-icon="bot"></i><select id="modelPick"></select></label>
         <button id="btnChatSettings" class="small" title="只對這段對話有效的設定：聊天紀錄上限、記憶、清空聊天…"><i data-icon="sliders-horizontal"></i>對話設定</button>
@@ -125,6 +126,8 @@
   <!-- ========== 設定頁 ========== -->
   <div id="settingsView" class="view" hidden>
     <header class="topbar"><h1><i data-icon="settings"></i>設定</h1></header>
+    <!-- 分頁列放在捲動區外面：固定在上方、保持透明（看得到背景），內容只在下方捲動 -->
+    <div id="settingsTabs" class="settings-tabs"></div>
     <main class="settings-main">
       <div id="settingsBody"></div>
       <div id="settingsFoot" class="settings-foot"></div>

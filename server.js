@@ -13,6 +13,7 @@ const { statusDefOf, hasStatusFields, initialStatus, currentStatus, applyReplySt
   worldDefOf, memberDef, worldInitialStatus, worldCurrentStatus, applyWorldReplyStatus, applyWorldManualStatus, extractTags, STATUS_PRESETS, cleanPresets } = require('./lib/status');
 const { isNewerVersion } = require('./lib/version');
 const { buildPrompt, buildWorldPrompt, substitute, estimateTokens, memoryCutIndex, npcLabel, LANGUAGES, languageNote } = require('./lib/prompt');
+const writing = require('./lib/writing');
 const memlib = require('./lib/memory');
 const { streamChat, listModels, isSelfHosted } = require('./lib/providers');
 const { NARRATOR, DIRECTOR_MAX_TOKENS, DIRECTOR_TEMPERATURE, cleanSpeakerText, playRound, restorePresent } = require('./lib/turns');
@@ -177,7 +178,7 @@ function resolveOwner(key) {
         // 輪到某個角色時，只用全域、世界專屬與他自己的世界書（別人的角色世界書屬於別人的知識）
         const self = turn && turn.speaker && turn.speaker !== 'narrator' ? members.find(m => m.id === turn.speaker) : null;
         return buildWorldPrompt({ world: w, members, history, settings, books: usable(self ? worldBooks([self]) : books), memory, archive: opts.archive ?? null, turn, speakerName,
-          status: worldDefOf(w), current: opts.status ?? null, present: opts.present ?? null });
+          status: worldDefOf(w), current: opts.status ?? null, present: opts.present ?? null, continuing: !!opts.continuing });
       },
     };
   }
@@ -192,8 +193,8 @@ function resolveOwner(key) {
     ctx: { char: ch.data.name, user: settings.user_name },
     settingText: () => cardSettingText(ch.data),
     booksOff, allBooks: () => booksFor([ch], settings),
-    // opts.status：目前狀態（狀態欄；沒有就用欄位的初始值）；opts.archive：這段對話的記憶庫
-    build: (history, memory, turn, opts = {}) => buildPrompt({ card: ch.data, history, settings, books: usable(booksFor([ch], settings)), memory, archive: opts.archive ?? null, status: opts.status ?? null, expressions: store.expressionInfo(key).map(e => e.name) }),
+    // opts.status：目前狀態（狀態欄；沒有就用欄位的初始值）；opts.archive：這段對話的記憶庫；opts.continuing：按「繼續」接著寫
+    build: (history, memory, turn, opts = {}) => buildPrompt({ card: ch.data, history, settings, books: usable(booksFor([ch], settings)), memory, archive: opts.archive ?? null, status: opts.status ?? null, expressions: store.expressionInfo(key).map(e => e.name), continuing: !!opts.continuing }),
   };
 }
 
@@ -459,7 +460,7 @@ function cleanInterrupted(chat) {
     if (Array.isArray(m.swipes) && m.swipes.length > 1) {
       // 重新生成留下的空白版本：拿掉它（各版本的思考、耗時、狀態一起），回到上一個版本
       const k = Math.min(Math.max(0, m.swipe_id ?? m.swipes.length - 1), m.swipes.length - 1);
-      for (const key of ['swipes', 'swipe_reasoning', 'swipe_timing', 'swipe_status']) if (Array.isArray(m[key]) && m[key].length > k) m[key].splice(k, 1);
+      for (const key of ['swipes', 'swipe_reasoning', 'swipe_timing', 'swipe_status', 'swipe_raw']) if (Array.isArray(m[key]) && m[key].length > k) m[key].splice(k, 1);
       m.swipe_id = m.swipes.length - 1;
       m.content = String(m.swipes[m.swipe_id] ?? '');
       if (m.swipe_reasoning?.[m.swipe_id]) m.reasoning = m.swipe_reasoning[m.swipe_id]; else delete m.reasoning;
@@ -515,7 +516,9 @@ function historyFor(chat, settings, { exclude = null, limit = 0 } = {}) {
   // idx：在整段對話裡的位置（記憶庫的回想用來判斷條目的來源是不是還在聊天紀錄裡）
   let list = chat.messages.slice(cut).map((m, j) => [m, cut + j]).filter(([m]) => m !== exclude);
   if (limit > 0) list = list.slice(-limit);
-  return list.map(([m, idx]) => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker, npc: m.npc, narration: m.narration, idx }));
+  // greeting：開場白；cut：這個版本被截斷或按了停止（timing.cut）。寫作提醒量測上一則時用（lib/writing.js）
+  return list.map(([m, idx]) => ({ role: m.role, content: stripThinkText(m.content), speaker: m.speaker, npc: m.npc, narration: m.narration, idx,
+    ...(m.greeting ? { greeting: true } : {}), ...(m.timing?.cut ? { cut: true } : {}) }));
 }
 /**
  * 你這一側的一則訊息：一般（你的角色）、你扮演的 NPC（npc：名字）、或你寫的旁白（narration）。
@@ -563,6 +566,9 @@ function settleStatus(owner, chat, target, prefix = '', src = target.content) {
       target.content = text;
       if (target.swipes) target.swipes[target.swipe_id ?? 0] = text;
     }
+    // 詞彙替換前的原文也拿掉標籤（「看原文」只看正文）
+    const k = target.swipe_id || 0;
+    if (Array.isArray(target.swipe_raw) && target.swipe_raw[k]) target.swipe_raw[k] = extractTags(target.swipe_raw[k]).text;
   }
   if (!has && !Array.isArray(target.swipe_status)) return;
   const arr = swipeStatus(target);
@@ -600,6 +606,50 @@ function setTiming(m, t, prefix) {
   if (prefix && m.timing) t = { ...m.timing, total: (m.timing.total || 0) + t.total, ...(t.tps ? { tps: t.tps } : {}) };
   m.timing = t;
   if (Array.isArray(m.swipe_timing)) m.swipe_timing[m.swipe_id || 0] = t;
+}
+/**
+ * 這個版本有沒有寫完：撞到最大回應 tokens、按了停止或出錯時記 timing.cut（跟著版本走，切換、刪除版本都不用另外處理）。
+ * 寫作提醒看到上一則有這個標記，就不說「上一則太短」；按「繼續」寫完時拿掉
+ */
+function setCut(m, cut) {
+  if (!m.timing) return;
+  const t = { ...m.timing };
+  if (cut) t.cut = true; else delete t.cut;
+  m.timing = t;
+  if (Array.isArray(m.swipe_timing)) m.swipe_timing[m.swipe_id || 0] = t;
+}
+/**
+ * 詞彙替換（設定 text_replacements）：只換這次新寫的 text，不換 prefix（按「繼續」時前面已經換過，再換一次會變成「微微笑」）。
+ * 有替換時，替換前的原文存在 swipe_raw（和 swipes 對齊；沒有替換的版本是空的），「看原文」用；
+ * 次數記在 timing.replaced（跟著版本走，「繼續」時累加）。回傳替換後的 text
+ */
+function replaceWords(settings, m, prefix, text) {
+  const k = m.swipe_id || 0;
+  const oldRaw = prefix && Array.isArray(m.swipe_raw) ? m.swipe_raw[k] || '' : '';
+  const { text: out, count } = writing.applyReplacements(text, writing.parseReplacements(settings.text_replacements));
+  const n = Array.isArray(m.swipes) ? m.swipes.length : 1;
+  const raws = Array.from({ length: n }, (_, j) => (Array.isArray(m.swipe_raw) && typeof m.swipe_raw[j] === 'string' ? m.swipe_raw[j] : ''));
+  // 前半段換過（oldRaw）：原文接上這次寫的；前半段沒換過、這次才換：原文＝前半段＋這次的原文；都沒換：這個版本沒有原文
+  raws[k] = count || oldRaw ? (oldRaw || prefix) + text : '';
+  if (raws.some(Boolean)) m.swipe_raw = raws; else delete m.swipe_raw;
+  if (count && m.timing) {
+    m.timing = { ...m.timing, replaced: (m.timing.replaced || 0) + count };
+    if (Array.isArray(m.swipe_timing)) m.swipe_timing[k] = m.timing;
+  }
+  return out;
+}
+/**
+ * 編輯訊息時：版本的內容改了，替換前的原文就對不上了，拿掉；畫面送來的原文只認伺服器原本存的（不能從外面塞原文進來）
+ */
+function keepRaw(old, m) {
+  if (!Array.isArray(m.swipe_raw)) return;
+  const n = Array.isArray(m.swipes) ? m.swipes.length : 1;
+  const text = (x, j) => (Array.isArray(x?.swipes) ? x.swipes[j] : j === (x?.swipe_id || 0) ? x?.content : undefined);
+  const raws = Array.from({ length: n }, (_, j) => {
+    const r = m.swipe_raw[j];
+    return typeof r === 'string' && r && Array.isArray(old?.swipe_raw) && old.swipe_raw[j] === r && text(old, j) === text(m, j) ? r : '';
+  });
+  if (raws.some(Boolean)) m.swipe_raw = raws; else delete m.swipe_raw;
 }
 /** 你扮演的 NPC 名稱：只留可以用的名字（太長截斷、去掉換行） */
 const cleanNpc = n => (typeof n === 'string' ? n.replace(/[\r\n]+/g, ' ').trim().slice(0, 40) : '');
@@ -683,6 +733,7 @@ async function handleGenerate(req, res) {
   let pendingUsage = null;
   const finalize = (target, prefix, text) => {
     delete target.gen_pending; // 生成結束（完成、停止或出錯）：不再是「生成到一半」
+    text = replaceWords(settings, target, prefix, text); // 詞彙替換（正常結束、停止或出錯都在這裡做）
     target.content = prefix + text;
     // 「繼續」接著寫的是畫面上這個版本：編輯前的「最初版」接不上新寫的部分，切回去會把接著寫的內容弄丟，所以拿掉這個版本的編輯紀錄
     if (prefix && text && target.edits && typeof target.edits === 'object') {
@@ -696,6 +747,7 @@ async function handleGenerate(req, res) {
       if (target.swipes && target.swipes.length > 1) {
         target.swipes.pop(); target.swipe_id = target.swipes.length - 1; target.content = target.swipes[target.swipe_id];
         if (Array.isArray(target.swipe_status)) target.swipe_status.length = target.swipes.length;
+        if (Array.isArray(target.swipe_raw)) target.swipe_raw.length = target.swipes.length;
       }
       else chat.messages.splice(chat.messages.indexOf(target), 1);
     }
@@ -727,7 +779,7 @@ async function handleGenerate(req, res) {
     current = { target, prefix };
     const history = historyFor(chat, settings, { exclude: prefix ? null : target });
     // 狀態欄：目前狀態不算正在生成的這一則（重新生成時是前一份狀態）
-    const { messages, info } = owner.build(history, chat.memory, turns || speaker ? { speaker, note } : null, statusOpts(owner, chat, target));
+    const { messages, info } = owner.build(history, chat.memory, turns || speaker ? { speaker, note } : null, { ...statusOpts(owner, chat, target), continuing: !!prefix });
     delete info.history_tokens; // 只有壓縮時用得到，不用送給畫面
     info.memory_cut = memoryCutIndex(chat, settings); // 已經整理進記憶、這次沒有送出的舊訊息數
     const estimated = messages.reduce((s, m) => s + estimateTokens(m.content), 0);
@@ -743,6 +795,7 @@ async function handleGenerate(req, res) {
       onReasoning: t => { mark(); job.reasoning += t; emit({ type: 'reasoning', text: t }); },
     });
     recordTiming(target, prefix, result.usage);
+    setCut(target, ['length', 'max_tokens'].includes(result.stop_reason));
     if (result.usage) {
       target.usage = result.usage;
       // 校正 token 估算：記下「實際輸入 ÷ 估算值」（逐次平滑，避免單次異常值影響太大）
@@ -794,6 +847,7 @@ async function handleGenerate(req, res) {
       // 狀態欄：每個版本各自的狀態（和 swipes 對齊），新版本先放 null（生成完再解析）
       const hadStatus = Array.isArray(last.swipe_status);
       if (hadStatus) last.swipe_status = swipeStatus(last);
+      if (Array.isArray(last.swipe_raw)) last.swipe_raw = last.swipes.map((_, k) => last.swipe_raw[k] || '').concat(''); // 詞彙替換前的原文：新版本先空著
       last.swipes.push(''); last.swipe_reasoning.push(''); last.swipe_timing.push(null); if (hadStatus) last.swipe_status.push(null); last.swipe_id = last.swipes.length - 1; last.content = ''; delete last.reasoning; delete last.timing;
       last.gen_pending = true; // 伺服器中途被強制結束時，下次打開對話會拿掉這個空白的版本（cleanInterrupted）
       save();
@@ -850,8 +904,8 @@ async function handleGenerate(req, res) {
     const result = lastResult || {};
     const truncated = ['length', 'max_tokens'].includes(result.stop_reason);
     let notice = null;
-    // 這段對話自己設定了回覆長度時，要到「對話設定」調整
-    const where = Number.isFinite(chat.max_tokens) ? '「對話設定」把「回覆長度」' : '「設定」把「最大回應 tokens」';
+    // 這段對話自己設定了最大回應 tokens 時，要到「對話設定」調整
+    const where = Number.isFinite(chat.max_tokens) ? '「對話設定」把「最大回應 tokens」' : '「設定」把「最大回應 tokens」';
     if (truncated && !job.text.trim()) {
       notice = result.reasoning
         ? `模型把 ${settings.max_tokens} tokens 全花在「思考」上，還沒開始回答就到上限了。請到${where}調高（建議 8192 以上），或把「思考程度」設低／關閉。`
@@ -870,7 +924,7 @@ async function handleGenerate(req, res) {
     try {
       if (current) {
         if (job.reasoning && !current.target.reasoning) setReasoning(current.target, job.reasoning, current.prefix);
-        if (job.text || job.reasoning) recordTiming(current.target, current.prefix, null);
+        if (job.text || job.reasoning) { recordTiming(current.target, current.prefix, null); setCut(current.target, true); }
         finalize(current.target, current.prefix, job.text);
         settleStatus(owner, chat, current.target, current.prefix);
         save();
@@ -900,9 +954,9 @@ async function handleGenerate(req, res) {
 // memory_error：上次整理記憶失敗的時間與原因（記憶狀態指示用；下次整理成功、手動編輯或換回上一版時拿掉）
 const MEMORY_KEYS = ['memory', 'memory_upto', 'memory_updated', 'memory_cut', 'memory_prev', 'memory_partial', 'memory_stale', 'memory_archive', 'memory_error'];
 // 對話設定（只對這段對話有效）：生成中也可以修改，生成存檔時以檔案裡的為準
-// 這段對話自己的生成參數（沒設定＝跟隨目前的模型設定）：上下文長度、創意發散度（Temperature）、回覆長度
+// 這段對話自己的生成參數（沒設定＝跟隨目前的模型設定）：上下文長度、創意發散度（Temperature）、最大回應 tokens
 const CHAT_GEN_KEYS = ['context_tokens', 'temperature', 'max_tokens'];
-const CHAT_SETTING_KEYS = ['history_cap', 'persona_id', 'user_name', 'user_persona', 'books_off', 'max_replies', 'npcs', 'think', ...CHAT_GEN_KEYS];
+const CHAT_SETTING_KEYS = ['history_cap', 'persona_id', 'user_name', 'user_persona', 'books_off', 'max_replies', 'npcs', 'think', 'reply_length', 'dialogue_ratio', ...CHAT_GEN_KEYS];
 // 這段對話的思考檔位（沒有＝跟隨模型設定）；送出前依供應商換成各自的參數
 // sim＝模擬思考：在提示詞最後要求先在 <thinking> 裡規劃再回覆，並主動關閉原生思考（避免兩種思考疊在一起）。
 // 只「不指定」不夠：預設就會思考的模型（新版 Claude、Gemini 3、推理模型）照樣會思考。
@@ -1002,7 +1056,7 @@ async function summarizeChat(charId, chatId, { full = false, until = Infinity, s
         // 回覆被截斷、記憶沒寫完：不能拿半截的記憶取代原本的（進度也不前進），這次的結果放棄
         if (!complete) {
           const where = aux ? `「設定 → API 設定」把模型設定檔「${aux.name}」的「最大回應 tokens」`
-            : Number.isFinite(chat.max_tokens) ? '「對話設定」把「回覆長度」' : '「設定」把「最大回應 tokens」';
+            : Number.isFinite(chat.max_tokens) ? '「對話設定」把「最大回應 tokens」' : '「設定」把「最大回應 tokens」';
           throw new Error(`整理記憶的回覆達到長度上限（${s.max_tokens} tokens）被截斷，記憶沒有寫完。為了不讓殘缺的內容蓋掉原本的記憶，這次的結果沒有存。請到${where}調高後再整理一次`);
         }
         return { out, entries };
@@ -1180,17 +1234,17 @@ function applyChatSettings(owner, chat) {
   const s = owner.settings;
   for (const k of CHAT_GEN_KEYS) if (Number.isFinite(chat[k])) s[k] = chat[k];
   applyThink(s, chat.think);
+  writing.applyChatWriting(s, chat); // 這段對話的回覆長度、對白比例（沒指定＝跟隨設定頁）
   s.token_scale = tokenScale(chat);
   s.history_cap = historyCap(owner, chat);
-  // 這段對話的你：指定了使用者設定檔就用它；否則用這段對話自訂的名字／人設；都沒有就用設定頁的
+  // 這段對話的你：名字用指定的使用者設定檔，否則用這段對話自訂的，都沒有就用設定頁的
+  // 人設：這段對話自己的人設最優先（只換人設、不換名字，例如依世界觀改能力與外表），其次是設定檔的，最後是設定頁的
   const persona = chat.persona_id ? (s.personas || []).find(p => p.id === chat.persona_id) : null;
   if (persona) {
     s.user_name = owner.ctx.user = persona.user_name || s.user_name;
     s.user_persona = persona.user_persona || '';
-  } else {
-    if (typeof chat.user_name === 'string' && chat.user_name.trim()) s.user_name = owner.ctx.user = chat.user_name.trim();
-    if (typeof chat.user_persona === 'string' && chat.user_persona.trim()) s.user_persona = chat.user_persona;
-  }
+  } else if (typeof chat.user_name === 'string' && chat.user_name.trim()) s.user_name = owner.ctx.user = chat.user_name.trim();
+  if (typeof chat.user_persona === 'string' && chat.user_persona.trim()) s.user_persona = chat.user_persona;
   owner.booksOff.clear();
   for (const k of chat.books_off || []) owner.booksOff.add(k);
   // 你扮演的 NPC 與你寫的旁白（提示詞裡會加上說明，模型才不會替 NPC 說話、也不會當成你的角色說的）
@@ -1358,6 +1412,13 @@ function checkShapes(obj) {
   if ('aux_profile' in obj && obj.aux_profile !== '' && !(typeof obj.aux_profile === 'string' && (store.getSettings().profiles || []).some(p => p.id === obj.aux_profile)))
     throw bad('找不到輔助模型選的模型設定檔，請重新選擇');
   for (const k of TEXT_SETTINGS) if (k in obj && typeof obj[k] !== 'string') throw bad(`「${k}」要是文字`);
+  // 寫作（lib/writing.js）：空白＝不指定
+  if ('reply_length' in obj && obj.reply_length !== '' && !Object.hasOwn(writing.LENGTHS, obj.reply_length)) throw bad('未知的回覆長度');
+  if ('dialogue_ratio' in obj && obj.dialogue_ratio !== '' && !Object.hasOwn(writing.DIALOGUE, obj.dialogue_ratio)) throw bad('未知的對白比例');
+  if ('style_sample' in obj && (typeof obj.style_sample !== 'string' || obj.style_sample.length > writing.STYLE_MAX))
+    throw bad(`文風範例要是文字，最多 ${writing.STYLE_MAX} 字`);
+  if ('text_replacements' in obj && (typeof obj.text_replacements !== 'string' || obj.text_replacements.length > writing.REPLACE_TEXT_MAX))
+    throw bad(`詞彙替換要是文字，最多 ${writing.REPLACE_TEXT_MAX} 字`);
 }
 /**
  * 開放區網（HOST=0.0.0.0）時，區網裡的其他裝置不能改 API 位址：
@@ -1450,7 +1511,43 @@ route('POST', '/api/open-data-folder', async (req, res) => {
 route('GET', '/api/broken-chats', (req, res) => send(res, 200, { files: store.brokenChatFiles() }));
 // languages：各對話語言的預設提醒文字（設定頁選語言時帶進輸入框）
 // local：這個請求是不是從執行酒館的這台電腦發出的（區網的其他裝置不顯示「開啟資料夾」這類只能在這台電腦做的按鈕）
-route('GET', '/api/settings', (req, res) => send(res, 200, { settings: withAvatar(store.getSettings()), keys: store.keyStatus(), version: APP_VERSION, corrupt: store.corruptFiles(), languages: LANGUAGES, local: isLoopback(req) }));
+route('GET', '/api/settings', (req, res) => send(res, 200, { settings: withAvatar(store.getSettings()), keys: store.keyStatus(), version: APP_VERSION, corrupt: store.corruptFiles(), languages: LANGUAGES, local: isLoopback(req),
+  // 寫作：回覆長度的選項與估算需要的 tokens（設定頁、對話設定檢查最大回應 tokens 夠不夠用）
+  writing: { lengths: writing.lengthTable(), dialogue: Object.fromEntries(Object.entries(writing.DIALOGUE).map(([k, v]) => [k, v.label])), style_max: writing.STYLE_MAX, replace_max: writing.REPLACE_TEXT_MAX },
+  replace_errors: writing.parseReplacements(store.getSettings().text_replacements).errors }));
+// 詞彙替換：檢查規則（設定頁邊打字邊顯示哪幾行不能用；不存檔）
+route('POST', '/api/writing/check-replacements', async (req, res) => {
+  const { text } = await readJsonBody(req);
+  if (typeof text !== 'string' || text.length > writing.REPLACE_TEXT_MAX) throw Object.assign(new Error(`詞彙替換要是文字，最多 ${writing.REPLACE_TEXT_MAX} 字`), { status: 400 });
+  const r = writing.parseReplacements(text);
+  send(res, 200, { count: r.count, errors: r.errors });
+});
+// 重複寫法偵測器：「忽略」一個片語（之後所有對話都不再列出）。在伺服器加進清單，不會蓋掉別的視窗剛加的
+route('POST', '/api/writing/repeat-ignore', async (req, res) => {
+  const { text } = await readJsonBody(req);
+  if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('要忽略的片語要是文字'), { status: 400 });
+  const saved = store.saveSettings({ repeat_ignore: writing.cleanIgnore([...(store.getSettings().repeat_ignore || []), text]) });
+  send(res, 200, { repeat_ignore: saved.repeat_ignore });
+});
+/**
+ * 重複寫法偵測器（對話設定的「重複的寫法」）：最近 12 則 AI 回覆裡重複出現的敘述片語。只讀不寫，也不會放進提示詞。
+ * 不算的：開場白、台詞、人名，以及角色卡、世界設定、使用者人設、這段對話用的世界書、記憶、同一段範圍裡你自己寫的訊息裡本來就有的詞
+ */
+route('GET', '/api/characters/:id/chats/:chat/repeats', (req, res, p) => {
+  const chat = store.getChat(p.id, p.chat);
+  const owner = resolveOwner(p.id);
+  applyChatSettings(owner, chat); // 這段對話的名字、NPC、停用的世界書
+  const s = owner.settings, msgs = chat.messages;
+  const ai = msgs.filter(m => m.role === 'assistant' && !m.greeting).slice(-12);
+  const from = ai.length ? msgs.indexOf(ai[0]) : msgs.length;
+  const strings = o => Object.values(o || {}).flatMap(v => (typeof v === 'string' ? [v] : Array.isArray(v) ? v.filter(x => typeof x === 'string') : []));
+  const skip = [owner.settingText(), s.user_persona,
+    ...owner.allBooks().filter(b => !owner.booksOff.has(b._key)).flatMap(b => (b.entries || []).filter(e => e.enabled !== false).flatMap(e => [e.content, ...(e.keys || [])])),
+    chat.memory, ...(chat.memory_archive || []).flatMap(strings),
+    ...msgs.slice(from).filter(m => m.role === 'user').map(m => m.content)].filter(x => typeof x === 'string').join('\n');
+  const names = [owner.name, s.user_name, ...(owner.members || []).map(m => m.card.name), ...(s.chat_npcs || [])];
+  send(res, 200, { ...writing.staleRuns(ai.map(m => m.content), skip, { names, ignore: s.repeat_ignore || [] }), english: s.reply_language === 'en' });
+});
 route('PUT', '/api/settings', async (req, res) => {
   // 使用者設定檔（清單與使用中的是哪一個）只能透過 /api/personas 修改，一定有一個在使用中
   // 模型設定檔（清單與使用中的是哪一個）只能透過 /api/profiles 修改：一定有一個在使用中，不能從這裡改成「不使用」
@@ -1465,10 +1562,12 @@ route('PUT', '/api/settings', async (req, res) => {
   }
   if ('reply_language' in patch && patch.reply_language !== 'custom' && !Object.hasOwn(LANGUAGES, patch.reply_language)) throw Object.assign(new Error('未知的對話語言'), { status: 400 });
   if ('language_custom' in patch && (typeof patch.language_custom !== 'string' || patch.language_custom.length > 4000)) throw Object.assign(new Error('自訂的語言提醒要是文字，最多 4000 字'), { status: 400 });
+  if ('repeat_ignore' in patch) patch.repeat_ignore = writing.cleanIgnore(patch.repeat_ignore); // 不是文字清單時當成空的；太多、太長的截掉
   const saved = store.saveSettings(patch);
   auxDown.clear(); // 改過設定：輔助模型馬上再試（見 markAuxDown）
   if ('trash_days' in patch) { try { store.purgeTrash(); } catch { /* 下次再清 */ } } // 保留天數縮短：馬上清掉過期的
-  send(res, 200, { settings: withAvatar(saved) });
+  // 詞彙替換有不能用的規則：照樣儲存（其他行照常套用），回傳是哪幾行、什麼原因
+  send(res, 200, { settings: withAvatar(saved), ...('text_replacements' in patch ? { replace_errors: writing.parseReplacements(saved.text_replacements).errors } : {}) });
 });
 route('GET', '/api/user/avatar', (req, res) => {
   const f = store.getUserAvatarPath();
@@ -2248,7 +2347,7 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
   // 對話設定：聊天紀錄上限（null = 跟隨預設，0 = 不限）
   if (body.history_cap === null) delete chat.history_cap;
   else if (Number.isInteger(body.history_cap) && body.history_cap >= 0) chat.history_cap = body.history_cap;
-  // 這段對話的上下文長度、Temperature、回覆長度（null＝跟隨目前的模型設定）
+  // 這段對話的上下文長度、Temperature、最大回應 tokens（null＝跟隨目前的模型設定）
   for (const k of CHAT_GEN_KEYS) {
     if (!(k in body)) continue;
     if (body[k] === null) { delete chat[k]; continue; }
@@ -2263,6 +2362,13 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
     else if (CHAT_THINK.includes(body.think)) chat.think = body.think;
     else throw Object.assign(new Error('思考檔位只能是 off、low、medium、high、sim（或 null＝跟隨模型設定）'), { status: 400 });
   }
+  // 這段對話的回覆長度、對白比例（null＝跟隨設定頁，'off'＝這段對話不指定）
+  for (const k of Object.keys(writing.CHAT_WRITING)) {
+    if (!(k in body)) continue;
+    if (body[k] === null) delete chat[k];
+    else if (writing.validChatWriting(k, body[k])) chat[k] = body[k];
+    else throw Object.assign(new Error(`${k === 'reply_length' ? '回覆長度' : '對白比例'}只能是 ${['off', ...Object.keys(writing.CHAT_WRITING[k])].join('、')}（或 null＝跟隨設定頁）`), { status: 400 });
+  }
   // 這段對話用哪個使用者設定檔（null＝不指定）
   if (body.persona_id === null) delete chat.persona_id;
   else if (typeof body.persona_id === 'string') {
@@ -2275,8 +2381,9 @@ route('PUT', '/api/characters/:id/chats/:chat', async (req, res, p) => {
     const v = k === 'user_name' ? body[k].trim().slice(0, 60) : body[k];
     if (v.trim()) chat[k] = v; else delete chat[k];
   }
-  // 自訂了這段對話的名字或人設、又沒有同時指定設定檔：改用自訂的（不然固定的使用者設定檔會蓋過自訂的內容）
-  if (!('persona_id' in body) && ['user_name', 'user_persona'].some(k => typeof body[k] === 'string' && body[k].trim())) delete chat.persona_id;
+  // 自訂了這段對話的名字、又沒有同時指定設定檔：改用自訂的名字（不然固定的使用者設定檔會蓋過）
+  // 只給人設不用拿掉設定檔：這段對話的人設本來就優先於設定檔的人設，名字與頭像照用設定檔的
+  if (!('persona_id' in body) && typeof body.user_name === 'string' && body.user_name.trim()) delete chat.persona_id;
   // 這段對話停用的世界書（key 見 resolveOwner）
   if (Array.isArray(body.books_off)) {
     const off = [...new Set(body.books_off.filter(k => typeof k === 'string' && /^(world|w:[\w-]{1,80}|emb:[\w-]{1,80})$/.test(k)))];
@@ -2319,6 +2426,7 @@ route('PUT', '/api/characters/:id/chats/:chat/messages/:index', async (req, res,
   const memory_stale = chat.messages[i].content !== body.message.content && i < (chat.memory_upto || 0) && !!chat.memory?.trim();
   if (memory_stale) chat.memory_stale = true;
   delete body.message.gen_pending; // 標記只由生成流程管理
+  keepRaw(chat.messages[i], body.message); // 改了內容的版本：詞彙替換前的原文拿掉
   chat.messages[i] = store.fixMessage(body.message); // 版本欄位格式不對的整理掉（例如 swipes 不是清單）
   if (body.message.npc && !(chat.npcs || []).includes(cleanNpc(body.message.npc))) chat.npcs = [...(chat.npcs || []), cleanNpc(body.message.npc)].filter(Boolean).slice(0, 30);
   store.saveChat(p.id, chat);

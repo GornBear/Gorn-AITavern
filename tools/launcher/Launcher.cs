@@ -17,9 +17,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("葛恩")]                 // 公司
 [assembly: AssemblyCopyright("© 2026 葛恩")]        // 著作權
 [assembly: AssemblyDescription("AI 酒館啟動程式（啟動本機伺服器並開啟應用程式視窗）Made by 葛恩 with Claude.")] // 註解
-[assembly: AssemblyVersion("2.4.2.0")]
-[assembly: AssemblyFileVersion("2.4.2.0")]          // 檔案版本
-[assembly: AssemblyInformationalVersion("2.4.2")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
+[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyFileVersion("2.5.0.0")]          // 檔案版本
+[assembly: AssemblyInformationalVersion("2.5.0")]   // 產品版本（package.json 是 2.0.0-beta 這類預先發布版時，這裡只寫 2.0.0）
 
 static class Launcher
 {
@@ -74,7 +74,7 @@ static class Launcher
             if (!File.Exists(inside))
             {
                 var r = MessageBox.Show("找不到 Node.js，AI 酒館需要它才能執行。\n\n請安裝 Node.js " + MinNode + " 以上的版本（LTS 版即可），裝好後再開一次。\n\n"
-                    + "不想安裝的話：從當初下載的 AI 酒館壓縮檔裡，把 runtime 資料夾中的 node.exe 複製回 AI 酒館資料夾的 runtime 資料夾，再開一次即可。\n\n"
+                    + "不想安裝的話：改下載附 Node.js 的完整版（檔名沒有 -lite 的那個），或是從完整版壓縮檔的 runtime 資料夾裡，把 node.exe 複製到這個 AI 酒館資料夾的 runtime 資料夾，再開一次即可。\n\n"
                     + "要現在開啟 Node.js 的下載頁面嗎？",
                     Title, MessageBoxButtons.YesNo, MessageBoxIcon.Error);
                 if (r == DialogResult.Yes) Process.Start("https://nodejs.org/");

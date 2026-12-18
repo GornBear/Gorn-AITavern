@@ -93,6 +93,13 @@ http.createServer((req, res) => {
       if ('max_tokens' in body) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.", type: 'invalid_request_error', param: 'max_tokens' } })); }
       if ('temperature' in body && body.temperature !== 1) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unsupported value: 'temperature' does not support 0.9 with this model. Only the default (1) value is supported.", type: 'invalid_request_error', param: 'temperature' } })); }
     }
+    // 像本機模型在讀很長的提示詞：約 2.5 秒後才送出回應標頭（每次請求記一行，測試有沒有自動重試）
+    if (body.model === 'slowheaders') {
+      fs.appendFileSync(path.join(DIR, 'slowheaders.log'), 'req\n');
+      const t = setTimeout(() => { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '終於讀完了' } }] })}\n\ndata: [DONE]\n\n`); res.end(); }, 2500);
+      res.on('close', () => clearTimeout(t));
+      return;
+    }
     if (body.model === 'down') { res.writeHead(503, { 'Content-Type': 'application/json' }); return res.end('{"error":{"message":"down"}}'); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const sse = o => res.write(`data: ${JSON.stringify(o)}\n\n`);

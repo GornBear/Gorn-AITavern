@@ -6,6 +6,7 @@
   try {
     const r = await api('GET', '/api/settings');
     state.settings = r.settings; state.keys = r.keys;
+    state.writing = r.writing || null; // 寫作的選項表（回覆長度、對白比例）
     state.local = !!r.local; // 這台電腦自己開的（不是區網的其他裝置）：顯示「開啟資料夾」這類按鈕
     applySavedAppearance();
     if (r.corrupt?.length) showCorruptBanner(r.corrupt);

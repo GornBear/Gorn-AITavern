@@ -1451,6 +1451,15 @@ function rawReq(method, url, headers = {}, body) {
   ok(r.data.persona_id === psA, '對話設定：這段對話指定使用者設定檔');
   r = await j('POST', '/api/prompt-preview', { char_id: id, chat_id: tcid2 });
   ok(r.data.messages[0].content.includes('[騎士 的人設]\nPERSONA_KNIGHT2'), '這段對話用那個設定檔的名字與人設');
+  // 只在這段對話換人設：設定檔與名字不變，提示詞用這段對話的人設
+  r = await j('PUT', `/api/characters/${id}/chats/${tcid2}`, { user_persona: 'WORLD_PERSONA 魔法學院的騎士' });
+  ok(r.data.persona_id === psA && !('user_name' in r.data) && r.data.user_persona.startsWith('WORLD_PERSONA'), '只給人設：保留指定的使用者設定檔');
+  r = await j('POST', '/api/prompt-preview', { char_id: id, chat_id: tcid2 });
+  ok(r.data.messages[0].content.includes('[騎士 的人設]\nWORLD_PERSONA') && !r.data.messages[0].content.includes('PERSONA_KNIGHT2'), '這段對話的人設取代設定檔的人設，名字照用設定檔的');
+  ok((await j('GET', '/api/personas')).data.personas.find(p => p.id === psA).user_persona === 'PERSONA_KNIGHT2', '使用者設定檔本身的人設沒被改');
+  r = await j('PUT', `/api/characters/${id}/chats/${tcid2}`, { persona_id: psA, user_persona: '' });
+  ok(r.data.persona_id === psA && !('user_persona' in r.data), '清空這段對話的人設：改回用設定檔的');
+  ok((await j('POST', '/api/prompt-preview', { char_id: id, chat_id: tcid2 })).data.messages[0].content.includes('[騎士 的人設]\nPERSONA_KNIGHT2'), '清空後提示詞用回設定檔的人設');
   {
     // 其他對話不受影響：建立時固定的設定檔（psDef：騎士／PERSONA_KNIGHT），設定頁已經切到「旅人」也一樣
     const other = (await j('POST', '/api/prompt-preview', { char_id: id, chat_id: tcid })).data.messages[0].content;
@@ -1888,6 +1897,48 @@ function rawReq(method, url, headers = {}, body) {
   fs.mkdirSync(path.join(TD, '.restore-new-88888'), { recursive: true });
   bk.startupBackup(20);
   ok(!fs.readdirSync(TD).some(n => n.startsWith('.restore-')), '啟動時清掉還原留下的暫存資料夾');
+  // 備份的圖片用硬連結：和角色資料夾裡的圖片共用同一份資料，不另外佔空間
+  {
+    const { solidPng } = require(path.join(PROJ, 'lib/png.js'));
+    const sha = b => require('crypto').createHash('sha1').update(b).digest('hex');
+    const BL = path.join(TD, 'backups', 'blobs');
+    const durl = b => 'data:image/png;base64,' + b.toString('base64');
+    const imgA = solidPng(7, 5, [10, 200, 30]), imgB = solidPng(7, 5, [200, 10, 30]), imgC = solidPng(7, 5, [1, 2, 3]);
+    const hc = (await j('POST', '/api/characters', { data: { name: '硬連結測試' }, avatar: durl(imgA) })).data;
+    const avPath = () => path.join(TD, 'char', fs.readdirSync(path.join(TD, 'char')).find(n => n.endsWith('-' + hc.id)), 'avatar.png');
+    const made = [bk.createBackup({ force: true, kind: 'manual' })];
+    const blobA = path.join(BL, sha(imgA)), blobB = path.join(BL, sha(imgB)), blobC = path.join(BL, sha(imgC));
+    ok(fs.existsSync(blobA) && fs.statSync(blobA).nlink > 1 && fs.statSync(avPath()).nlink > 1, '備份的圖片用硬連結：和角色資料夾的圖片共用同一份資料',
+      JSON.stringify({ blob: fs.existsSync(blobA) && fs.statSync(blobA).nlink }));
+    const st = bk.backupStatus();
+    ok(st.images_shared > 0 && st.total_size === st.items.reduce((s, b) => s + b.size, 0) + st.images_size - st.images_shared, '佔用空間：和原檔共用的圖片不另外算', JSON.stringify({ ...st, items: st.items.length }));
+    // 透過酒館換圖（寫新檔再換名字）：角色資料夾換成新圖，備份裡的仍是舊圖
+    await j('PUT', `/api/characters/${hc.id}`, { avatar: durl(imgB) });
+    ok(sha(fs.readFileSync(blobA)) === sha(imgA) && sha(fs.readFileSync(avPath())) === sha(imgB), '換圖後，備份裡的仍是舊圖');
+    made.push(bk.createBackup({ force: true, kind: 'manual' }));
+    // 搬家（複製 userdata）後硬連結會變回兩份：下次備份時換回共用
+    fs.copyFileSync(blobB, blobB + '.copy'); fs.renameSync(blobB + '.copy', blobB);
+    const before = fs.statSync(blobB).nlink;
+    made.push(bk.createBackup({ force: true, kind: 'manual' }));
+    ok(before === 1 && fs.statSync(blobB).nlink > 1 && sha(fs.readFileSync(blobB)) === sha(imgB) && !fs.readdirSync(BL).some(n => n.endsWith('.tmp')),
+      '共用圖片變成獨立的一份（例如搬家後）：下次備份時換回硬連結', `${before} → ${fs.statSync(blobB).nlink}`);
+    // 用其他程式直接覆蓋原檔：備份裡的也跟著變；還原時照樣還原，並回報是哪幾張
+    fs.writeFileSync(avPath(), imgA);
+    const changedBlob = sha(fs.readFileSync(blobB)) !== sha(imgB);
+    r = await j('POST', `/api/backups/${made[2]}/restore`);
+    ok(changedBlob && r.status === 200 && r.data.images_changed.length === 1 && r.data.images_changed[0].endsWith('/avatar.png'),
+      '還原時發現圖片在備份之後被直接改過：照樣還原，並回報是哪幾張', JSON.stringify(r.data));
+    ok(bk.backupStatus().items[0].name === r.data.safety, '同一秒內建立好幾份：剛建立的「還原前」備份排在最新（不重用被輪替掉的序號）', r.data.safety);
+    r = await j('POST', `/api/backups/${r.data.safety}/restore`);
+    ok(r.status === 200 && Array.isArray(r.data.images_changed) && !r.data.images_changed.length, '圖片沒被改過：不回報', JSON.stringify(r.data));
+    // 磁碟不支援硬連結：改回複製一份
+    await j('PUT', `/api/characters/${hc.id}`, { avatar: durl(imgC) });
+    process.env.TAVERN_BACKUP_NO_LINK = '1';
+    try { made.push(bk.createBackup({ force: true, kind: 'manual' })); } finally { delete process.env.TAVERN_BACKUP_NO_LINK; }
+    ok(fs.existsSync(blobC) && fs.statSync(blobC).nlink === 1 && sha(fs.readFileSync(blobC)) === sha(imgC), '不能建立硬連結時，改回複製一份');
+    for (const n of made) bk.deleteBackup(n);
+    await j('DELETE', `/api/characters/${hc.id}`);
+  }
   // 手動改壞的 card.json（少了 data）：略過這一張，首頁與對話清單照常
   {
     const broken = path.join(TD, 'char', '壞掉的卡-brokencard1');
@@ -2974,6 +3025,35 @@ function rawReq(method, url, headers = {}, body) {
       && /usesStatus\(state\.char\) \? hideStatusTags/.test(fs.readFileSync(path.join(PROJ, 'public/js/chat.js'), 'utf8')),
     '前端：串流時隱藏標籤的規則和伺服器相同，卡片沒有狀態欄時不隱藏');
 
+    // 卡片與 AI 回覆 HTML 的樣式：超大的數值、負數、calc() 這類函式、以視窗為單位的寫法拿掉（core.js 標記起來的那一段＋cleanStyle）
+    {
+      const cssOk = core.slice(core.indexOf('const CSS_OK'), core.indexOf('\n', core.indexOf('const CSS_OK')));
+      const cleanSrc = core.slice(core.indexOf('// ---- 樣式數值檢查開始'), core.indexOf('/** 外部圖片的佔位'));
+      const { cleanStyle } = require('vm').runInNewContext(cssOk + '\n' + cleanSrc + ';({ cleanStyle })');
+      const gone = s => cleanStyle(s) === '', kept = s => cleanStyle(s) === s;
+      // 使用者提供的 6 段範例：寬度、grid、不換行交給畫面的 CSS（泡泡裡左右捲動），數值過大的直接拿掉
+      ok(kept('width: 5000px; background-color: #335') && kept('display: grid; width: 3000px') && kept('white-space: nowrap'),
+        '樣式：寬度、grid、不換行照樣保留（由訊息區的 CSS 關在泡泡裡）', [cleanStyle('width: 5000px; background-color: #335'), cleanStyle('display: grid; width: 3000px')].join(' / '));
+      ok(gone('font-size: 600px') && gone('margin-bottom: 8000px') && cleanStyle('border: 200px solid red; padding: 300px') === '',
+        '樣式：超大字、超大留白、粗邊框加內距都拿掉', [cleanStyle('font-size: 600px'), cleanStyle('margin-bottom: 8000px'), cleanStyle('border: 200px solid red; padding: 300px')].join(' / '));
+      ok(gone('font: 600px serif') && gone('font: 16px/50 serif') && kept('font: italic 600 16px/1.5 serif') && kept("font: 14px 'Noto Sans TC', serif"),
+        '樣式：font 簡寫的字級與行高一起檢查（粗細 600、字型名稱裡的字不算）');
+      ok(['font-size: calc(10 * 60px)', 'font-size: clamp(500px, 50vw, 900px)', 'width: var(--x)', 'padding: min(10px, 500px)', 'margin: max(1px, 9000px)'].every(gone),
+        '樣式：calc()、clamp()、min()、max()、var() 整條拿掉（能算出任何數值）');
+      ok(['width: 100vw', 'font-size: 5vh', 'margin-top: 10dvh', 'padding: 3vmin'].every(gone), '樣式：以視窗為單位的寫法拿掉');
+      ok(['margin-top: -500px', 'text-indent: -9999px', 'letter-spacing: -3px', 'margin: 0 -1em'].every(gone) && kept('text-shadow: -1px -1px 0 #000, 1px 1px 0 #000'),
+        '樣式：負數拿掉（文字陰影的位移可以是負的）');
+      ok(gone('font-size: 3em') && kept('font-size: 1.5em') && kept('font-size: 3rem') && gone('font-size: 4rem') && kept('font-size: 150%') && gone('font-size: 200%') && kept('font-size: 36pt') && gone('font-size: 40pt'),
+        '樣式：字級上限（px 48、em 1.5、rem 3、% 150：em 和 % 會一層一層相乘）');
+      ok(kept('margin: 1em 0') && kept('padding: 4px 8px') && kept('border: 1px solid #c9a') && kept('border-radius: 50%') && kept('line-height: 1.8') && kept('letter-spacing: 2px')
+        && kept('color: rgb(255, 0, 0)') && kept('background-color: hsl(200 50% 30%)') && kept('text-shadow: 0 0 8px rgba(255, 200, 100, .8)'),
+        '樣式：一般排版的數值照樣保留（顏色函式裡的數字不算）');
+      ok(gone('line-height: 50') && gone('line-height: 500px') && gone('border-width: 1e5px') && gone('padding: 60%'), '樣式：行高、看不懂的單位、過大的百分比也拿掉');
+      const css = fs.readFileSync(path.join(PROJ, 'public/style.css'), 'utf8');
+      ok(/\.msg \.mtext \{ overflow-x: auto; overflow-y: hidden;/.test(css) && /\.mtext \*, \.greet-preview \* \{ max-width: 100%; \}/.test(css)
+        && /\.msg \.mtext \{ white-space: pre-wrap; overflow-wrap: break-word; \}/.test(css) && !/\.(mtext|detail-intro|greet-preview)[^{]*\{[^}]*word-break: break-word/.test(css),
+        '訊息區：內容關在泡泡裡（太寬的左右捲動、不出現垂直捲軸），斷行不會把表格擠成一字一行');
+    }
     // 對話的 Markdown：core.js 裡標記起來的那一段是純字串函式，單獨載入測試
     {
       const mdSrc = core.slice(core.indexOf('// ---- Markdown 開始'), core.indexOf('// ---- Markdown 結束'));
@@ -4309,6 +4389,46 @@ function rawReq(method, url, headers = {}, body) {
       'settings.json 損毀時暫停呼叫 AI（不用預設的 API 位址送出金鑰），修好後恢復', JSON.stringify(out));
     rmTree(dir);
   }
+  // ---------- 本機模型遲遲沒有開始回應：說明可能的原因，不自動重試（重送只會讓它從頭再讀一次提示詞） ----------
+  {
+    const os = require('os'), { execFileSync } = require('child_process');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-localwait-'));
+    const shLog = path.join(LOGDIR, 'slowheaders.log');
+    try { fs.unlinkSync(shLog); } catch { /* 還沒有 */ }
+    const script = `
+      const store = require(${JSON.stringify(path.join(PROJ, 'lib/storage.js'))});
+      const { streamChat } = require(${JSON.stringify(path.join(PROJ, 'lib/providers.js'))});
+      const s = store.getSettings();
+      const settings = { ...s, provider: 'openai', openai: { ...s.openai, base_url: process.env.MOCK_URL + '/v1', model: 'slowheaders' }, retry_max: 2 };
+      let err = null, retries = 0;
+      streamChat({ settings, messages: [{ role: 'user', content: 'hi' }], onText() {}, onRetry() { retries++; } }).catch(e => { err = e; })
+        .finally(() => console.log(JSON.stringify({ msg: err && err.message, retries })));`;
+    let out = {};
+    try {
+      out = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: PROJ, encoding: 'utf8',
+        env: { ...process.env, TAVERN_DATA_DIR: path.join(dir, 'data'), TAVERN_CONFIG: path.join(dir, 'config.json'), TAVERN_WINDOW_FILE: path.join(dir, 'window.json'),
+          OPENAI_API_KEY: 'sk-test-not-real', TAVERN_LOCAL_CONNECT_MS: '800' } }).trim().split('\n').pop());
+    } catch (e) { out = { error: String(e.stdout || e.message).slice(-300) }; }
+    const reqs = fs.existsSync(shLog) ? fs.readFileSync(shLog, 'utf8').trim().split('\n').length : 0;
+    ok(/本機模型超過 1 秒沒有開始回應/.test(out.msg || '') && /上下文長度調小/.test(out.msg || '') && out.retries === 0 && reqs === 1,
+      '本機模型遲遲沒有開始回應：說明原因（提示詞太長、上下文長度調小），不自動重試', JSON.stringify({ ...out, reqs }));
+    const pj = fs.readFileSync(path.join(PROJ, 'lib/providers.js'), 'utf8');
+    ok(/local \? 270000 : 90000/.test(pj), '等待開始回應：雲端 90 秒、本機模型 4 分半（Node.js 內建 fetch 最多等 5 分鐘）');
+    rmTree(dir);
+  }
+  // ---------- 設定頁：恢復預設保留你自己的內容；「放棄修改」按鈕；分頁列固定在上方 ----------
+  {
+    const sj = fs.readFileSync(path.join(PROJ, 'public/js/settings.js'), 'utf8');
+    const reset = sj.slice(sj.indexOf("把「提示詞設定」這一頁填回程式的預設值"), sj.indexOf("toast('已填入預設值", sj.indexOf("把「提示詞設定」這一頁填回程式的預設值")));
+    ok(reset.length > 0 && !/setLang\(|style_sample\.value|text_replacements\.value/.test(reset) && /不會改變：對話語言、文風範例、詞彙替換/.test(reset),
+      '提示詞設定的恢復預設：不動對話語言、文風範例、詞彙替換，確認視窗也寫明');
+    ok(/ic\('undo-2', '放棄修改'\)/.test(sj) && !/按「還原」/.test(sj), '設定頁底部是「放棄修改」（迴轉箭頭圖示），說明文字一致');
+    const css = fs.readFileSync(path.join(PROJ, 'public/style.css'), 'utf8');
+    const html = fs.readFileSync(path.join(PROJ, 'public/index.html'), 'utf8');
+    ok(/<div id="settingsTabs" class="settings-tabs"><\/div>\s*<main class="settings-main">/.test(html) && /\$\('#settingsTabs'\)\.append\(tabBar\)/.test(sj)
+      && !/#settingsBody \.tabs/.test(css) && /\.settings-main \{[^}]*mask-image/.test(css),
+      '設定頁的分頁列在捲動區外面（固定在上方、背景透明），內容捲到上緣時淡出');
+  }
   // ---------- 區網：所有位址加起來錯太多次，整個區網登入暫停；IPv6 以網段計算 ----------
   {
     const { createLanAuth, addrKey } = require(path.join(PROJ, 'lib/lan-auth.js'));
@@ -4372,6 +4492,254 @@ function rawReq(method, url, headers = {}, body) {
     m = (await j('GET', url)).data.messages[0];
     ok(/"type":"done"/.test(g) && !/is not a function/.test(g) && Array.isArray(m.swipes) && m.swipes.length === 2 && m.swipe_id === 1, '檔案裡 swipes 壞掉的訊息：重新生成照常完成', g.slice(-200));
     await j('DELETE', `/api/characters/${fc.id}`);
+  }
+  // ---------- 寫作：回覆長度、對白比例、文風範例（lib/writing.js） ----------
+  {
+    const W = require(path.join(PROJ, 'lib/writing.js'));
+    const P = require(path.join(PROJ, 'lib/prompt.js'));
+    // 量測：拿掉狀態欄、思考、HTML、Markdown 與空白；English 算單字
+    ok(W.measureLength('<details><summary>狀態</summary>很長的狀態欄內容</details>你好，世界。\n**粗體** <status>心情：好</status>', false) === 8
+      && W.measureLength('<thinking>想很多想很多</thinking>Hello there, my friend.', true) === 4, '寫作：量測長度時拿掉狀態欄、思考、標籤與符號');
+    ok(Math.abs(W.dialogueRatio('他說：「你好」') - 2 / 7) < 1e-9 && W.dialogueRatio('『心想心想』他說。') === 0
+      && Math.abs(W.dialogueRatio('“Hi” he said.') - 2 / 11) < 1e-9, '寫作：對白比例算「」與 “”，『』不算');
+    const hist0 = [{ role: 'assistant', content: '開場', greeting: true }, { role: 'user', content: '嗨' }];
+    ok(W.lastReply(hist0) === null && W.lastReply([...hist0, { role: 'assistant', content: 'A', speaker: 'x' }, { role: 'assistant', content: 'B', speaker: 'y' }], 'x').content === 'A',
+      '寫作：上一則是開場白時不量；輪流發言只看同一位發言者');
+    const none = W.writingParts({ settings: {}, history: hist0 });
+    ok(!none.head.length && !none.tail.length && !Object.keys(none.info).length, '寫作：全部不指定時什麼都不加');
+
+    // 大世界：各種發言者拿到的規則（直接組提示詞）
+    const wm = [{ id: 'a', card: { name: '甲甲' } }, { id: 'b', card: { name: '乙乙' } }];
+    const wset = { main_prompt: 'MAIN', world_prompt: 'WORLD', reply_length: 'mid', dialogue_ratio: 'half', style_sample: 'STYLE_SAMPLE_W', reply_language: 'zh-TW', context_tokens: 64000, max_tokens: 4096 };
+    const whist = [{ role: 'assistant', content: '開場', greeting: true, speaker: 'narrator' }, { role: 'user', content: '嗨' },
+      { role: 'assistant', content: '甲甲一直看著窗外沒說話。', speaker: 'a' }, { role: 'assistant', content: '「好啊好啊好啊好啊好啊」', speaker: 'b' }, { role: 'user', content: '然後呢' }];
+    const wb = turn => P.buildWorldPrompt({ world: { name: '世界' }, members: wm, history: whist, settings: wset, books: [], memory: '', turn, speakerName: id => wm.find(m => m.id === id)?.card.name || '旁白' });
+    const all = r => r.messages.map(m => m.content).join('\n');
+    const headOf = r => r.messages[0].content;
+    const tailOf = r => { let i = r.messages.length; while (i > 0 && r.messages[i - 1].role === 'system') i--; return r.messages.slice(i).map(m => m.content).join('\n'); };
+    const uni = wb(null), dir = wb({ speaker: null, director: true }), nar = wb({ speaker: 'narrator' }), ca = wb({ speaker: 'a' }), cb = wb({ speaker: 'b' });
+    ok(headOf(uni).includes('【回覆長度】') && headOf(uni).includes('【對白比例】') && headOf(uni).includes('STYLE_SAMPLE_W') && tailOf(uni).includes('對白和敘述約各半'),
+      '寫作：大世界旁白統一時規則在開頭、提醒在最後');
+    ok(headOf(dir) === headOf(nar) && headOf(nar) === headOf(ca) && headOf(ca) === headOf(cb) && headOf(ca).includes('STYLE_SAMPLE_W') && !headOf(ca).includes('【回覆長度】') && !headOf(ca).includes('對白比例'),
+      '寫作：輪流發言時共用的開頭完全相同，只有文風範例（快取照樣重用）');
+    ok(!all(dir).includes('對白比例') && !all(dir).includes('回覆長度') && !all(nar).includes('對白比例') && !all(nar).includes('回覆長度'), '寫作：輪流發言的導演與旁白沒有長度與對白比例');
+    ok(tailOf(ca).includes('[對白比例]') && tailOf(ca).includes('甲甲') && tailOf(ca).includes('上一則幾乎沒有對白') && ca.info.writing.last_ratio === 0
+      && tailOf(cb).includes('[對白比例]') && !tailOf(cb).includes('上一則') && cb.info.writing.last_ratio > 0.8 && !all(ca).includes('【回覆長度】'),
+      '寫作：輪流發言的角色在自己的最後一段拿到對白比例，量測只看自己的上一則，不套用回覆長度');
+    ok(tailOf(ca).trim().endsWith(P.LANGUAGES['zh-TW']), '寫作：語言提醒仍然是最後一段');
+    const caCont = P.buildWorldPrompt({ world: { name: '世界' }, members: wm, history: whist, settings: wset, books: [], memory: '', turn: { speaker: 'a' }, speakerName: id => id, continuing: true });
+    ok(tailOf(caCont).includes('[對白比例]') && !tailOf(caCont).includes('上一則'), '寫作：按「繼續」時不加量測上一則的提醒');
+
+    // 經由 API：設定驗證、提示詞預覽、生成
+    let r = await j('GET', '/api/settings');
+    ok(r.data.writing?.lengths?.mid?.tokens_zh === 1050 && r.data.writing.style_max === W.STYLE_MAX && r.data.settings.reply_length === '' && r.data.settings.dialogue_ratio === '' && r.data.settings.style_sample === '',
+      '寫作：預設全部不指定，設定 API 帶回選項表', JSON.stringify(r.data.writing));
+    ok((await j('PUT', '/api/settings', { reply_length: 'huge' })).status === 400 && (await j('PUT', '/api/settings', { dialogue_ratio: 'all' })).status === 400
+      && (await j('PUT', '/api/settings', { style_sample: 'x'.repeat(W.STYLE_MAX + 1) })).status === 400 && (await j('PUT', '/api/settings', { style_sample: 3 })).status === 400,
+      '寫作：不認得的選項、太長或不是文字的文風範例被拒絕');
+    await j('PUT', '/api/settings', { provider: 'openai', openai: { base_url: MOCK + '/v1', model: 'mock-a' }, reply_length: '', dialogue_ratio: '', style_sample: '', reply_language: 'zh-TW' });
+    const wc = (await j('POST', '/api/characters', { data: { name: 'WRITE_T', description: 'WRITE_DESC', first_mes: '開場白很短。' } })).data;
+    const mk = async msgs => {
+      const c = (await j('POST', `/api/characters/${wc.id}/chats`, {})).data;
+      await j('PUT', `/api/characters/${wc.id}/chats/${c.id}`, { messages: [c.messages[0], ...msgs] });
+      return c.id;
+    };
+    const pv = async cid => (await j('POST', '/api/prompt-preview', { char_id: wc.id, chat_id: cid })).data;
+    const U = t => ({ role: 'user', content: t, time: 1 });
+    const A = (t, extra = {}) => ({ role: 'assistant', content: t, swipes: [t], swipe_id: 0, time: 1, ...extra });
+    const cShort = await mk([U('嗨'), A('短短的回覆。'), U('然後呢')]);
+    const before = await pv(cShort);
+    ok(!before.info.writing && !all(before).includes('【回覆長度】') && !all(before).includes('【對白比例】') && !all(before).includes('【文風參考】'),
+      '寫作：沒設定時提示詞裡完全沒有寫作規則');
+
+    await j('PUT', '/api/settings', { reply_length: 'mid' });
+    let p = await pv(cShort);
+    ok(headOf(p).includes('【回覆長度】') && headOf(p).includes('約 700 字') && tailOf(p).includes('上一則回覆大約寫了 6 字，這次照約 700 字寫') && p.info.writing.length === 700 && p.info.writing.length_hint,
+      '寫作：回覆長度的規則在開頭；上一則太短時最後提醒', tailOf(p));
+    const cGreet = await mk([U('嗨')]);
+    p = await pv(cGreet);
+    ok(headOf(p).includes('【回覆長度】') && !tailOf(p).includes('上一則') && p.info.writing.last_length === undefined, '寫作：上一則是開場白時不提醒長度');
+    const cCut = await mk([U('嗨'), A('寫到一半', { timing: { total: 5, cut: true } }), U('然後呢')]);
+    p = await pv(cCut);
+    ok(!tailOf(p).includes('上一則') && p.info.writing.last_length === 4, '寫作：上一則被截斷或停止時不提醒「太短」');
+    const cLong = await mk([U('嗨'), A('長'.repeat(1200)), U('然後呢')]);
+    const pLong = await pv(cLong);
+    ok(tailOf(pLong).includes('上一則回覆大約寫了 1200 字') && headOf(pLong) === headOf(await pv(cShort)), '寫作：太長也提醒；量測結果只在最後，開頭不變（快取照樣重用）');
+
+    await j('PUT', '/api/settings', { dialogue_ratio: 'half', style_sample: '雨下了一整夜。STYLE_SAMPLE_X' });
+    p = await pv(cShort);
+    ok(headOf(p).includes('【對白比例】') && headOf(p).includes('寡言') && headOf(p).includes('【文風參考】') && headOf(p).includes('STYLE_SAMPLE_X')
+      && headOf(p).indexOf('【文風參考】') < headOf(p).indexOf('WRITE_DESC') && tailOf(p).includes('對白和敘述約各半') && !tailOf(p).includes('環境描寫精簡') && tailOf(p).includes('上一則幾乎沒有對白'),
+      '寫作：對白比例與文風範例在開頭（接在系統提示之後）；對白太少時加碼提醒', tailOf(p));
+    ok(p.messages.at(-1).content === P.LANGUAGES['zh-TW'], '寫作：語言提醒仍然是最後一則系統訊息');
+    const cTalk = await mk([U('嗨'), A('「好呀好呀好呀好呀好呀」她笑著說。'), U('然後呢')]);
+    p = await pv(cTalk);
+    ok(!tailOf(p).includes('多開口') && p.info.writing.last_ratio > 0.5, '寫作：對白夠多時不加碼');
+    await j('PUT', '/api/settings', { dialogue_ratio: 'more' });
+    p = await pv(cTalk);
+    ok(tailOf(p).includes('環境描寫精簡') && headOf(p).includes('約六到七成'), '寫作：以對白為主時才提醒環境描寫精簡');
+
+    // 生成：送出的內容有寫作提醒；按「繼續」時沒有量測上一則的提醒
+    await gen({ char_id: wc.id, chat_id: cShort, mode: 'normal', user_message: '再說一次' });
+    let q = lastReq();
+    ok(q.messages[0].content.includes('【回覆長度】') && q.messages.at(-1).content.includes('上一則回覆大約寫了'), '寫作：生成時送出規則與提醒');
+    await gen({ char_id: wc.id, chat_id: cShort, mode: 'continue' });
+    q = lastReq();
+    ok(q.messages[0].content.includes('【回覆長度】') && !JSON.stringify(q.messages).includes('上一則回覆大約寫了') && !JSON.stringify(q.messages).includes('這次讓角色多開口'),
+      '寫作：按「繼續」時開頭照常、沒有量測上一則的提醒', JSON.stringify(q.messages.slice(1)));
+    // 按停止：這個版本記下沒寫完（cut），下次不說太短；按「繼續」寫完後拿掉
+    const cStop = await mk([U('嗨')]);
+    await gen({ char_id: wc.id, chat_id: cStop, mode: 'normal', user_message: '說點什麼' }, 2);
+    let sc = (await j('GET', `/api/characters/${wc.id}/chats/${cStop}`)).data;
+    ok(sc.messages.at(-1).timing?.cut === true, '寫作：按停止時記下這個版本沒寫完', JSON.stringify(sc.messages.at(-1).timing));
+    await j('PUT', `/api/characters/${wc.id}/chats/${cStop}`, { messages: [...sc.messages, U('繼續說')] });
+    p = await pv(cStop);
+    ok(!tailOf(p).includes('上一則回覆大約寫了'), '寫作：上一則按了停止時不提醒太短', tailOf(p));
+    sc = (await j('GET', `/api/characters/${wc.id}/chats/${cStop}`)).data;
+    await j('PUT', `/api/characters/${wc.id}/chats/${cStop}`, { messages: sc.messages.slice(0, -1) });
+    await gen({ char_id: wc.id, chat_id: cStop, mode: 'continue' });
+    sc = (await j('GET', `/api/characters/${wc.id}/chats/${cStop}`)).data;
+    ok(sc.messages.at(-1).timing && !sc.messages.at(-1).timing.cut, '寫作：按「繼續」寫完後拿掉沒寫完的標記', JSON.stringify(sc.messages.at(-1).timing));
+
+    // 對話設定：只對這段對話有效的回覆長度、對白比例（沒有＝跟隨設定頁，'off'＝這段對話不指定）
+    const s1 = { reply_length: 'mid', dialogue_ratio: 'half' }, s2 = { reply_length: 'mid' };
+    W.applyChatWriting(s1, { reply_length: 'off', dialogue_ratio: 'more' });
+    W.applyChatWriting(s2, { reply_length: 'bogus' });
+    ok(s1.reply_length === '' && s1.dialogue_ratio === 'more' && s1.writing_own.reply_length && s1.writing_own.dialogue_ratio
+      && s2.reply_length === 'mid' && !s2.writing_own.reply_length, '寫作：對話的設定蓋過設定頁；「不指定」清掉設定頁的；不認得的值不理');
+    const cu = `/api/characters/${wc.id}/chats/${cShort}`;
+    ok((await j('PUT', cu, { reply_length: 'huge' })).status === 400 && (await j('PUT', cu, { dialogue_ratio: 'mid' })).status === 400, '寫作：對話設定不認得的選項被拒絕');
+    r = await j('PUT', cu, { reply_length: 'xlong', dialogue_ratio: 'off' });
+    ok(r.data.reply_length === 'xlong' && r.data.dialogue_ratio === 'off', '寫作：存下這段對話的回覆長度與對白比例', JSON.stringify(r.data));
+    p = await pv(cShort);
+    ok(headOf(p).includes('約 1500 字') && !all(p).includes('【對白比例】') && !tailOf(p).includes('多開口')
+      && p.info.writing.length === 1500 && p.info.writing.length_own && p.info.writing.dialogue_own && !p.info.writing.dialogue,
+      '寫作：這段對話指定的長度蓋過設定頁；對白比例「不指定」時設定頁的也不加', JSON.stringify(p.info.writing));
+    p = await pv(cTalk);
+    ok(headOf(p).includes('約 700 字') && headOf(p).includes('【對白比例】') && !p.info.writing.length_own && !p.info.writing.dialogue_own, '寫作：其他對話仍跟隨設定頁');
+    await gen({ char_id: wc.id, chat_id: cShort, mode: 'normal', user_message: '再一次' });
+    ok(lastReq().messages[0].content.includes('約 1500 字') && !lastReq().messages[0].content.includes('【對白比例】'), '寫作：生成時用這段對話的設定');
+    ok((await j('GET', cu)).data.reply_length === 'xlong', '寫作：生成存檔後這段對話的設定還在');
+    r = await j('PUT', cu, { reply_length: null, dialogue_ratio: null });
+    ok(!('reply_length' in r.data) && !('dialogue_ratio' in r.data) && headOf(await pv(cShort)).includes('約 700 字'), '寫作：改回跟隨設定頁');
+
+    await j('PUT', '/api/settings', { reply_length: '', dialogue_ratio: '', style_sample: '' });
+    p = await pv(cShort);
+    ok(!p.info.writing && !all(p).includes('【回覆長度】') && !all(p).includes('【文風參考】'), '寫作：改回不指定後完全不加');
+    await j('DELETE', `/api/characters/${wc.id}`);
+  }
+  // ---------- 詞彙替換（E）：生成後把舊詞換成新詞，原文存在 swipe_raw ----------
+  {
+    const W = require(path.join(PROJ, 'lib/writing.js'));
+    // 解析：一般、多個舊詞、刪除、正規表示式、註解；錯誤回報行數與原因
+    const rules = W.parseReplacements('# 註解\n眼中閃過一絲 → 眼裡透出\n一絲 →\n嘴角|唇角 => 嘴邊\n/(他|她)輕笑了一聲/i -> $1笑了\n/(a+)+/ → x\n/x*/ → y\n沒有箭頭\n/abc → z\n/a/q → b\n → 空的');
+    ok(rules.count === 4 && rules.regex.length === 1 && rules.words.get('唇角') === '嘴邊' && rules.words.get('一絲') === ''
+      && JSON.stringify(rules.errors.map(e => e.line)) === '[6,7,8,9,10,11]' && /巢狀/.test(rules.errors[0].reason) && /空字串/.test(rules.errors[1].reason),
+      '詞彙替換：解析規則；不能用的行回報行數與原因', JSON.stringify(rules.errors));
+    const out = W.applyReplacements('她眼中閃過一絲驚訝，嘴角上揚，一絲不苟。她輕笑了一聲。<status>\n心情：一絲\n</status>\n```一絲```<thinking>一絲</thinking>', rules);
+    ok(out.text === '她眼裡透出驚訝，嘴邊上揚，不苟。她笑了。<status>\n心情：一絲\n</status>\n```一絲```<thinking>一絲</thinking>' && out.count === 4,
+      '詞彙替換：長的詞優先、正規表示式可以用 $1；狀態欄、程式碼、思考區塊不動', JSON.stringify(out));
+    ok(W.applyReplacements('笑 微笑', W.parseReplacements('笑 → 微笑\n微笑 → 大笑')).text === '微笑 大笑', '詞彙替換：一般詞彙一次換好，換上去的字不會再被換');
+    ok(W.applyReplacements('<status>寫到一半一絲', rules).text === '<status>寫到一半一絲', '詞彙替換：沒有結尾的狀態欄保護到最後');
+
+    // 設定與檢查 API
+    ok((await j('PUT', '/api/settings', { text_replacements: 3 })).status === 400 && (await j('PUT', '/api/settings', { text_replacements: 'x'.repeat(W.REPLACE_TEXT_MAX + 1) })).status === 400,
+      '詞彙替換：不是文字或太長被拒絕');
+    let r = await j('POST', '/api/writing/check-replacements', { text: 'a → b\n沒有箭頭' });
+    ok(r.data.count === 1 && r.data.errors.length === 1 && r.data.errors[0].line === 2, '詞彙替換：檢查 API 回報不能用的行', JSON.stringify(r.data));
+    r = await j('PUT', '/api/settings', { provider: 'openai', openai: { base_url: MOCK + '/v1', model: 'mock-a' }, text_replacements: '晚上好 → 早安\n石榴汽水|啊啦 → 熱茶\n/呵+/ → 嘿\n壞掉的一行' });
+    ok(r.status === 200 && r.data.settings.text_replacements.includes('晚上好') && r.data.replace_errors.length === 1 && r.data.replace_errors[0].line === 4,
+      '詞彙替換：有不能用的行照樣儲存，回傳是哪幾行', JSON.stringify(r.data.replace_errors));
+    ok((await j('GET', '/api/settings')).data.replace_errors.length === 1, '詞彙替換：讀取設定時也帶回不能用的行');
+
+    // 生成：存下替換後的內容與原文（假 API 的回覆：啊啦……晚上好呀～「要喝點石榴汽水嗎？」 呵呵～）
+    const rc = (await j('POST', '/api/characters', { data: { name: 'REPLACE_T', first_mes: '開場。' } })).data;
+    const ch = (await j('POST', `/api/characters/${rc.id}/chats`, {})).data;
+    const url = `/api/characters/${rc.id}/chats/${ch.id}`;
+    const RAW = '啊啦……晚上好呀～「要喝點石榴汽水嗎？」 呵呵～', NEW = '熱茶……早安呀～「要喝點熱茶嗎？」 嘿～';
+    let ev = await gen({ char_id: rc.id, chat_id: ch.id, mode: 'normal', user_message: '嗨' });
+    let c = (await j('GET', url)).data, m = c.messages.at(-1);
+    ok(m.content === NEW && m.swipes[0] === NEW && m.swipe_raw?.[0] === RAW && m.timing?.replaced === 4 && ev.find(e => e.type === 'msg_end')?.message.content === NEW,
+      '詞彙替換：生成後存替換後的內容，原文存在 swipe_raw，次數記在耗時裡', JSON.stringify({ c: m.content, raw: m.swipe_raw, t: m.timing }));
+    await gen({ char_id: rc.id, chat_id: ch.id, mode: 'normal', user_message: '再一次' });
+    ok(JSON.stringify(lastReq().messages).includes(NEW) && !JSON.stringify(lastReq().messages).includes('石榴汽水'), '詞彙替換：送給 AI 的聊天紀錄是替換後的文字');
+    // 重新生成：新版本有自己的原文；規則清空後再生成的版本沒有原文，對齊不會亂
+    await j('PUT', '/api/settings', { text_replacements: '' });
+    await gen({ char_id: rc.id, chat_id: ch.id, mode: 'regenerate' });
+    c = (await j('GET', url)).data; m = c.messages.at(-1);
+    ok(m.swipes.length === 2 && m.content === RAW && JSON.stringify(m.swipe_raw) === JSON.stringify([RAW, '']) && !m.timing.replaced,
+      '詞彙替換：沒有替換的版本沒有原文，swipe_raw 和版本對齊', JSON.stringify(m.swipe_raw));
+    // 手動編輯：改了內容的版本拿掉原文；畫面送來的原文不認
+    const edited = { ...m, swipe_id: 0, content: '我改過了', swipes: ['我改過了', m.swipes[1]] };
+    await j('PUT', `${url}/messages/${c.messages.length - 1}`, { message: edited });
+    m = (await j('GET', url)).data.messages.at(-1);
+    ok(!m.swipe_raw, '詞彙替換：手動編輯後那個版本的原文拿掉', JSON.stringify(m.swipe_raw));
+    await j('PUT', `${url}/messages/${c.messages.length - 1}`, { message: { ...m, swipe_raw: ['假的原文', ''] } });
+    ok(!(await j('GET', url)).data.messages.at(-1).swipe_raw, '詞彙替換：不能從外面塞原文進來');
+
+    // 按停止：留下的部分也替換；「繼續」只換接著寫的部分，原文接得起來
+    await j('PUT', '/api/settings', { text_replacements: '晚上好 → 早安\n石榴汽水|啊啦 → 熱茶\n/呵+/ → 嘿\n早安 → 不該再換' });
+    const ch2 = (await j('POST', `/api/characters/${rc.id}/chats`, {})).data;
+    const url2 = `/api/characters/${rc.id}/chats/${ch2.id}`;
+    await gen({ char_id: rc.id, chat_id: ch2.id, mode: 'normal', user_message: '嗨' }, 2);
+    m = (await j('GET', url2)).data.messages.at(-1);
+    const stopRaw = m.swipe_raw?.[0] || '';
+    ok(m.content.startsWith('熱茶') && !m.content.includes('啊啦') && stopRaw.startsWith('啊啦') && m.timing?.cut, '詞彙替換：按停止時留下的部分也替換', JSON.stringify({ c: m.content, raw: m.swipe_raw }));
+    const before = m.content;
+    await gen({ char_id: rc.id, chat_id: ch2.id, mode: 'continue' });
+    m = (await j('GET', url2)).data.messages.at(-1);
+    ok(m.content === before + NEW && m.swipe_raw[0] === stopRaw + RAW && !m.content.includes('不該再換'),
+      '詞彙替換：「繼續」只換接著寫的部分（前面不會再換一次），原文接得起來', JSON.stringify({ c: m.content, raw: m.swipe_raw }));
+    // 前半段沒換過、「繼續」才換：原文＝前半段＋這次的原文
+    const ch3 = (await j('POST', `/api/characters/${rc.id}/chats`, {})).data;
+    const url3 = `/api/characters/${rc.id}/chats/${ch3.id}`;
+    await j('PUT', url3, { messages: [ch3.messages[0], { role: 'user', content: '嗨', time: 1 }, { role: 'assistant', content: '前半段。', swipes: ['前半段。'], swipe_id: 0, time: 1 }] });
+    await gen({ char_id: rc.id, chat_id: ch3.id, mode: 'continue' });
+    m = (await j('GET', url3)).data.messages.at(-1);
+    ok(m.content === '前半段。' + NEW && m.swipe_raw?.[0] === '前半段。' + RAW, '詞彙替換：前半段沒換過時，原文是前半段加上這次的原文', JSON.stringify(m.swipe_raw));
+    await j('PUT', '/api/settings', { text_replacements: '' });
+    await j('DELETE', `/api/characters/${rc.id}`);
+  }
+  // ---------- 重複寫法偵測器（C）：只列給使用者看，不放進提示詞 ----------
+  {
+    const W = require(path.join(PROJ, 'lib/writing.js'));
+    ok(W.staleRuns(['眼中閃過一絲', '眼中閃過一絲']).items.length === 0 && W.staleRuns(['眼中閃過一絲', '眼中閃過一絲']).replies === 2, '重複寫法：不到 3 則回覆時回傳空清單');
+    const many = Array.from({ length: 3 }, () => Array.from({ length: 25 }, (_, i) => '第' + '一二三四五六七八九十'[i % 10] + '組' + '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥天地人'[i] + '的片語').join('。'));
+    ok(W.staleRuns(many).items.length === 20, '重複寫法：最多 20 個');
+    ok(JSON.stringify(W.cleanIgnore('x')) === '[]' && W.cleanIgnore(['a', 'a', 3, 'b'.repeat(80)]).join() === 'a,' + 'b'.repeat(50) && W.cleanIgnore(Array.from({ length: 600 }, (_, i) => 'k' + i)).length === 500,
+      '重複寫法：忽略清單不是文字清單時當成空的，太多、太長的截掉');
+
+    await j('PUT', '/api/settings', { provider: 'openai', openai: { base_url: MOCK + '/v1', model: 'mock-a' }, reply_language: 'zh-TW', repeat_ignore: [] });
+    const rc = (await j('POST', '/api/characters', { data: { name: '艾拉', description: '她常看著窗外的霓虹燈閃爍。', first_mes: '開場白的句子在這裡。' } })).data;
+    const ch = (await j('POST', `/api/characters/${rc.id}/chats`, {})).data;
+    const url = `/api/characters/${rc.id}/chats/${ch.id}`;
+    const U = t => ({ role: 'user', content: t, time: 1 });
+    const A = t => ({ role: 'assistant', content: t, swipes: [t], swipe_id: 0, time: 1 });
+    await j('PUT', url, { memory: '記憶裡的片語在此。', messages: [ch.messages[0],
+      U('嗨'), A('艾拉眼中閃過一絲驚訝的神色。「重複的台詞重複的台詞」窗外的霓虹燈閃爍。開場白的句子。忽略掉的片語。<status>狀態欄的重複</status>'),
+      U('你說的話題很有趣'), A('他眼中閃過一絲驚訝的神色。「重複的台詞重複的台詞」窗外的霓虹燈閃爍。只出現兩次的句子。記憶裡的片語在此。你說的話題。忽略掉的片語。<status>狀態欄的重複</status>'),
+      U('然後'), A('艾拉眼中閃過一絲驚訝的神色，沒有說話。窗外的霓虹燈閃爍。開場白的句子。只出現兩次的句子。記憶裡的片語在此。你說的話題。忽略掉的片語。<status>狀態欄的重複</status>'),
+      U('再來'), A('記憶裡的片語在此。你說的話題。')] });
+    const before = (await j('GET', url)).data;
+    const pv0 = (await j('POST', '/api/prompt-preview', { char_id: rc.id, chat_id: ch.id })).data;
+    let r = (await j('GET', `${url}/repeats`)).data;
+    const texts = r.items.map(x => x.text);
+    const hit = r.items.find(x => x.text === '眼中閃過一絲驚訝的神色');
+    ok(r.replies === 4 && hit?.count === 3 && hit.sample.before === '艾拉' && hit.sample.after.startsWith('，沒有說話'),
+      '重複寫法：出現在 3 則以上的敘述片語列出來（片語接回完整的一句），附上最新一次的例句', JSON.stringify(r.items));
+    ok(!texts.some(t => /台詞|霓虹|兩次|記憶裡|話題|開場白|艾拉|狀態欄/.test(t)),
+      '重複寫法：台詞、人名、開場白、只出現 2 次的、角色卡、記憶、使用者訊息、狀態欄裡的都不算', JSON.stringify(texts));
+    ok(texts.includes('忽略掉的片語'), '重複寫法：還沒忽略的片語會列出來');
+    r = await j('POST', '/api/writing/repeat-ignore', { text: '忽略掉的片語' });
+    ok(r.data.repeat_ignore.includes('忽略掉的片語') && !(await j('GET', `${url}/repeats`)).data.items.some(x => x.text === '忽略掉的片語'), '重複寫法：按過忽略的片語不再列出');
+    ok((await j('POST', '/api/writing/repeat-ignore', { text: '' })).status === 400, '重複寫法：忽略空白被拒絕');
+    const after = (await j('GET', url)).data;
+    ok(JSON.stringify(after) === JSON.stringify(before), '重複寫法：找重複不會改動對話檔');
+    ok(JSON.stringify((await j('POST', '/api/prompt-preview', { char_id: rc.id, chat_id: ch.id })).data.messages) === JSON.stringify(pv0.messages),
+      '重複寫法：送給 AI 的提示詞完全不受影響');
+    r = await j('PUT', '/api/settings', { repeat_ignore: 'not-a-list' });
+    ok(r.status === 200 && JSON.stringify(r.data.settings.repeat_ignore) === '[]', '重複寫法：清除忽略清單（不是清單時當成空的）');
+    await j('DELETE', `/api/characters/${rc.id}`);
   }
   // ---------- 預覽伺服器：資料、內附的 Node.js、瀏覽器快取都放在暫存資料夾；每次從乾淨的資料開始 ----------
   {
